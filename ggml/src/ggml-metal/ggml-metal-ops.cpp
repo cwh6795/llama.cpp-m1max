@@ -2110,7 +2110,15 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    // hints from the graph (0 when not set)
+    const int32_t n_rows = ggml_get_op_params_i32(op, 3) > 0 ? ggml_get_op_params_i32(op, 3) : ne20;
+    const int32_t n_read = ggml_get_op_params_i32(op, 4) > 0 ? ggml_get_op_params_i32(op, 4) : 1;
+
+    // op param 0: number of state snapshots, src[3]: scalar gate, src[6]: replay
+    const bool rows4 = ggml_get_op_params_i32(op, 0) == 1 && op->src[3]->ne[0] == 1 && op->src[6] == nullptr &&
+        n_rows % 4 == 0 && n_rows <= ne20;
+
+    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op, rows4);
 
     // when fused with the trailing cache cpy, the snapshots are written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_CACHE)
@@ -2193,6 +2201,8 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb81   =*/ pgb ? pgb->nb[1] : 0,
         /*.nb82   =*/ pgb ? pgb->nb[2] : 0,
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
+        /*.n_rows =*/ n_rows,
+        /*.n_read =*/ n_read,
     };
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2209,6 +2219,14 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pv  ? pv  : op->src[0]), ida++); // pend_v
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pgb ? pgb : op->src[0]), ida++); // pend_gb
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), ida++); // n_rep
+
+    if (rows4) {
+        const int nsg = n_rows % 16 == 0 ? 4 : 1; // simdgroups per threadgroup, 4 rows each
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_rows/(4*nsg), op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+
+        return n_fuse;
+    }
 
     const int nsg = pipeline.nsg;
 

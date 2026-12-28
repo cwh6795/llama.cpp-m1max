@@ -1072,6 +1072,8 @@ typedef struct {
     uint64_t nb81;   // pend_gb
     uint64_t nb82;
     uint64_t nb83;
+    int32_t  n_rows; // state rows to compute, the rest is zero
+    int32_t  n_read; // only the last of every n_read outputs is used
 } ggml_metal_kargs_gated_delta_net;
 
 typedef struct {

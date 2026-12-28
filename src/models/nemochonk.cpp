@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../../ggml/src/ggml-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -423,6 +424,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_reshape_4d(ctx0, value, d, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+    // hints for the backend: the value rows from v on are zero, and only the last of every r updates is read
+    if (out->view_src && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
+        ggml_set_op_params_i32(out->view_src, 3, (int32_t) v);
+        ggml_set_op_params_i32(out->view_src, 4, (int32_t) r);
+    }
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));

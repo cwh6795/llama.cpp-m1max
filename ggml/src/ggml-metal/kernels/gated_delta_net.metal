@@ -207,6 +207,132 @@ kernel void kernel_gated_delta_net_impl(
 #undef K
 }
 
+// K == 1 and no replay: each simdgroup handles 4 rows of the state, so k and q are read once for all of them
+// rows >= n_rows are known to be zero, and the output is computed for the last of every n_read tokens only
+template<short NC> // state columns per thread
+kernel void kernel_gated_delta_net_rows4(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * dst,
+        device       char * dst_fuse,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+#define S_v FC_gated_delta_net_ne20
+
+    const uint tx = tpitg.x;
+
+    const uint i23 = tgpig.z;
+    const uint i21 = tgpig.y;
+    const uint i20 = (tgpig.x*ntg.y + tpitg.y)*4;
+
+    const uint i01 = i21 % args.ne01;
+    const uint i11 = i21 % args.ne11;
+
+    const float scale = 1.0f / sqrt((float)S_v);
+
+    const uint state_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
+
+    device const float * s_ptr = (device const float *) (s) + state_base + tx*NC;
+
+    float4 ls[NC]; // [column][row]
+
+    FOR_UNROLL (short j = 0; j < NC; j++) {
+        ls[j] = float4(s_ptr[j], s_ptr[j + S_v], s_ptr[j + 2*S_v], s_ptr[j + 3*S_v]);
+    }
+
+    device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20;
+
+    device const float * q_ptr = (device const float *) (q + i23*args.nb03 + i01*args.nb01) + tx*NC;
+    device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11) + tx*NC;
+    device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21) + i20;
+
+    device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
+    device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21);
+
+    int i_read = 0;
+
+    for (int t = 0; t < args.ne22; t++) {
+        const float g_exp = exp(g_ptr[0]);
+
+        float kt[NC];
+        float4 s_k = 0.0f;
+
+        FOR_UNROLL (short j = 0; j < NC; j++) {
+            kt[j] = k_ptr[j];
+
+            ls[j] *= g_exp;
+
+            s_k += ls[j]*kt[j];
+        }
+
+        s_k = simd_sum(s_k);
+
+        const float4 d = (float4(*(device const packed_float4 *) v_ptr) - s_k)*b_ptr[0];
+
+        FOR_UNROLL (short j = 0; j < NC; j++) {
+            ls[j] += kt[j]*d;
+        }
+
+        if (++i_read == args.n_read) {
+            i_read = 0;
+
+            float4 y = 0.0f;
+
+            FOR_UNROLL (short j = 0; j < NC; j++) {
+                y += ls[j]*q_ptr[j];
+            }
+
+            y = simd_sum(y);
+
+            if (tx == 0) {
+                *(device packed_float4 *) (dst_attn + t*args.ne21*S_v) = packed_float4(y*scale);
+            }
+        }
+
+        q_ptr += args.ns02;
+        k_ptr += args.ns12;
+        v_ptr += args.ns22;
+
+        b_ptr += args.ne21;
+        g_ptr += args.ne21;
+    }
+
+    const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
+
+    device float * dst_state = (args.nb_out > 0 ? (device float *) dst_fuse : (device float *) dst + attn_size) + state_base + tx*NC;
+
+    FOR_UNROLL (short j = 0; j < NC; j++) {
+        FOR_UNROLL (short r = 0; r < 4; r++) {
+            dst_state[j + r*S_v] = ls[j][r];
+        }
+    }
+
+    // the zero rows
+    for (uint i = i20 + args.n_rows; i < (uint) S_v; i += args.n_rows) {
+        FOR_UNROLL (short r = 0; r < 4; r++) {
+            if (i + r < (uint) S_v) {
+                FOR_UNROLL (short j = 0; j < NC; j++) {
+                    dst_state[j + (i - i20 + r)*S_v] = 0.0f;
+                }
+            }
+        }
+    }
+
+#undef S_v
+}
+
+typedef decltype(kernel_gated_delta_net_rows4<4>) kernel_gated_delta_net_rows4_t;
+
+template [[host_name("kernel_gated_delta_net_rows4_f32_1")]] kernel kernel_gated_delta_net_rows4_t kernel_gated_delta_net_rows4<1>;
+template [[host_name("kernel_gated_delta_net_rows4_f32_2")]] kernel kernel_gated_delta_net_rows4_t kernel_gated_delta_net_rows4<2>;
+template [[host_name("kernel_gated_delta_net_rows4_f32_4")]] kernel kernel_gated_delta_net_rows4_t kernel_gated_delta_net_rows4<4>;
+
 typedef decltype(kernel_gated_delta_net_impl<4>) kernel_gated_delta_net_t;
 
 template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<1>;
