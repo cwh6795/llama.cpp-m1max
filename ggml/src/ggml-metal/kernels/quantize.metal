@@ -387,6 +387,71 @@ template [[host_name("kernel_concat_i16")]]  kernel kernel_concat_t kernel_conca
 template [[host_name("kernel_concat_i32")]]  kernel kernel_concat_t kernel_concat<int>;
 template [[host_name("kernel_concat_i64")]]  kernel kernel_concat_t kernel_concat<long>;
 
+// concat along dim 0 with a transposed src1 (nb11 == sizeof(float)), in tiles of 32x32
+kernel void kernel_concat_trans_f32(
+        constant ggml_metal_kargs_concat & args,
+        device  const char * src0,
+        device  const char * src1,
+        device        char * dst,
+        threadgroup  float * tile [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]]) {
+    const int i3 = tgpig.z/args.ne2;
+    const int i2 = tgpig.z%args.ne2;
+    const int b0 = tgpig.x*32;
+    const int b1 = tgpig.y*32;
+
+    // read: contiguous along dim 1
+    {
+        const int i0 = b0 + tpitg.x;
+        const int i1 = b1 + tpitg.y*4;
+
+        if (i0 < args.ne0 && i1 < args.ne1) {
+            threadgroup float * t = tile + tpitg.x + tpitg.y*4*32;
+            const int n = min(4, args.ne1 - i1);
+
+            if (i0 < args.ne00) {
+                device const char * p = src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01 + i0*args.nb00;
+                for (int k = 0; k < n; ++k) {
+                    t[k*32] = *(device const float *) (p + k*args.nb01);
+                }
+            } else {
+                device const float * p = (device const float *) (src1 + i3*args.nb13 + i2*args.nb12 + (i0 - args.ne00)*args.nb10) + i1;
+                if (n == 4) {
+                    const float4 v = float4(*(device const packed_float4 *) p);
+                    t[0] = v[0]; t[32] = v[1]; t[64] = v[2]; t[96] = v[3];
+                } else {
+                    for (int k = 0; k < n; ++k) {
+                        t[k*32] = p[k];
+                    }
+                }
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // write: contiguous along dim 0
+    {
+        const int i0 = b0 + tpitg.y*4;
+        const int i1 = b1 + tpitg.x;
+
+        if (i0 < args.ne0 && i1 < args.ne1) {
+            threadgroup const float * t = tile + tpitg.x*32 + tpitg.y*4;
+            device float * y = (device float *) (dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1) + i0;
+            const int n = min(4, args.ne0 - i0);
+
+            if (n == 4) {
+                *(device packed_float4 *) y = packed_float4(t[0], t[1], t[2], t[3]);
+            } else {
+                for (int k = 0; k < n; ++k) {
+                    y[k] = t[k];
+                }
+            }
+        }
+    }
+}
+
 template<typename block_q>
 kernel void kernel_concat_q(
         constant ggml_metal_kargs_concat & args,

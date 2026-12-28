@@ -235,6 +235,74 @@ static bool ggml_metal_fusion_check_tanh_relu_sqr(
     return true;
 }
 
+// concat(state, transpose(reshape(concat(concat(a, b), c)))) along dim 0, the first two results are not used elsewhere
+static bool ggml_metal_fusion_check_concat_trans(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    const int n_raw = (int) fusion->ops_all.size();
+    const int i0    = node_idxs[idx];
+
+    if (i0 + n_raw > gf->n_nodes || node_idxs[idx + 2] != i0 + n_raw - 1) {
+        return false;
+    }
+
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < n_raw; ++i) {
+        raw_idxs[i] = i0 + i;
+        if (gf->nodes[i0 + i]->op != fusion->ops_all[i]) {
+            return false;
+        }
+    }
+
+    const int outputs[1] = { i0 + n_raw - 1 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, n_raw, fusion->ops_all.data(), outputs, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * ab    = nodes[0];
+    const ggml_tensor * abc   = nodes[1];
+    const ggml_tensor * res   = nodes[2];
+    const ggml_tensor * resh  = gf->nodes[i0 + 2];
+    const ggml_tensor * trans = gf->nodes[i0 + 3];
+
+    if (abc->src[0] != ab || resh->src[0] != abc || trans->src[0] != resh || res->src[1] != trans) {
+        return false;
+    }
+
+    // [channels, tokens] -> [channels, tokens per sequence, sequences]
+    if (abc->ne[2] != 1 || abc->ne[3] != 1 || resh->ne[0] != abc->ne[0] || resh->ne[3] != 1) {
+        return false;
+    }
+
+    for (const ggml_tensor * t : { ab, abc, res, (const ggml_tensor *) ab->src[0], (const ggml_tensor *) ab->src[1], (const ggml_tensor *) abc->src[1], (const ggml_tensor *) res->src[0] }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        if (ggml_get_op_params_i32(nodes[i], 0) != 0) {
+            return false;
+        }
+    }
+
+    // the parts start at tile boundaries
+    if (ab->src[0]->ne[0] % 32 != 0 || ab->src[1]->ne[0] % 32 != 0) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    return !ggml_metal_fusion_overlap(res, res->src[0]) && !ggml_metal_fusion_overlap(res, ab->src[0]) &&
+           !ggml_metal_fusion_overlap(res, ab->src[1])  && !ggml_metal_fusion_overlap(res, abc->src[1]);
+}
+
 // ADD x N: each ADD reads the previous ADD as src0, and all addends must share layout and buffer
 static bool ggml_metal_fusion_check_add_chain(
         const ggml_metal_fusion       * fusion,
@@ -911,6 +979,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+static const std::vector<ggml_op> ops_concat_trans = { GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_TRANSPOSE, GGML_OP_CONCAT };
+
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
@@ -962,6 +1032,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_TANH_RELU_SQR, ops_tanh_relu_sqr, {}, false, ggml_metal_fusion_check_tanh_relu_sqr },
+
+    { GGML_METAL_FUSION_CONCAT_TRANS, ops_concat_trans, {}, true, ggml_metal_fusion_check_concat_trans },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 };

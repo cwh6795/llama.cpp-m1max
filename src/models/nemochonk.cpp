@@ -390,8 +390,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+    // evaluate the three projections first, so that the concats are next to each other
+    auto * wq = build_lora_mm(l.wq, x);
+    auto * wk = build_lora_mm(l.wk, x);
+    auto * wv = build_lora_mm(l.wv, x);
+    ggml_build_forward_expand(gf, wq);
+    ggml_build_forward_expand(gf, wk);
+    ggml_build_forward_expand(gf, wv);
+    auto * qkv = ggml_concat(ctx0, wq, wk, 0);
+    qkv = ggml_concat(ctx0, qkv, wv, 0);
     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
