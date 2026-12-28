@@ -2160,6 +2160,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_dense_mm(ggml_metal_library_t lib, int d) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_flash_attn_ext_dense_mm_f16_dk%d_dv%d", d, d);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mm(ggml_metal_library_t lib) {
     const char * name = "kernel_flash_attn_ext_sparse_mm_f16_dk256_dv256";
 

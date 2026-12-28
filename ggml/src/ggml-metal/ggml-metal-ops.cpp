@@ -4282,6 +4282,63 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
     } else if (!use_sparse && !ggml_metal_op_flash_attn_ext_use_vec(op)) {
+        // no mask: use larger tiles (tested on Apple7 only)
+        if (props_dev->gpu_family > 0 && props_dev->gpu_family < 9 && kv_type == GGML_TYPE_F16 && !has_mask && !has_bias && !has_scap && !has_sinks &&
+            ne00 == 128 && ne20 == 128 && ne01 >= 32 && ne11_attn >= 128) {
+            auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_dense_mm(lib, ne00);
+
+            if (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 256) {
+                ggml_metal_kargs_flash_attn_ext args = {
+                    /*.ne01          =*/ ne01,
+                    /*.ne02          =*/ ne02,
+                    /*.ne03          =*/ ne03,
+                    /*.nb01          =*/ nb01,
+                    /*.nb02          =*/ nb02,
+                    /*.nb03          =*/ nb03,
+                    /*.ne11          =*/ (int32_t) ne11_attn,
+                    /*.ne_12_2       =*/ ne12,
+                    /*.ne_12_3       =*/ has_rows ? ne03 : ne13, // the gathered K/V holds one copy per stream
+                    /*.ns10          =*/ (int32_t) (nb11_attn/nb10_attn),
+                    /*.nb11          =*/ nb11_attn,
+                    /*.nb12          =*/ nb12_attn,
+                    /*.nb13          =*/ nb13_attn,
+                    /*.ns20          =*/ (int32_t) (nb21_attn/nb20_attn),
+                    /*.nb21          =*/ nb21_attn,
+                    /*.nb22          =*/ nb22_attn,
+                    /*.nb23          =*/ nb23_attn,
+                    /*.ne31          =*/ ne31,
+                    /*.ne32          =*/ ne32,
+                    /*.ne33          =*/ ne33,
+                    /*.nb31          =*/ nb31,
+                    /*.nb32          =*/ nb32,
+                    /*.nb33          =*/ nb33,
+                    /*.ne1           =*/ ne1,
+                    /*.ne2           =*/ ne2,
+                    /*.ne3           =*/ ne3,
+                    /*.scale         =*/ scale,
+                    /*.max_bias      =*/ max_bias,
+                    /*.m0            =*/ m0,
+                    /*.m1            =*/ m1,
+                    /*.n_head_log2   =*/ n_head_log2,
+                    /*.logit_softcap =*/ logit_softcap,
+                };
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+                ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
+                ggml_metal_encoder_set_buffer  (enc, bid_dst,  4);
+
+                // scores, diagonals, flags, queries
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*128*4 + 4*64*4 + 8*4 + 32*ne00*2, 0);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + 31)/32, ne02, ne03, 256, 1, 1);
+
+                return 1;
+            }
+        }
+
         // 8x8 simdgroup kernel
         const int nqptg = OP_FLASH_ATTN_EXT_NQPSG; // queries per threadgroup
         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
