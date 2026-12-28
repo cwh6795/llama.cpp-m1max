@@ -767,6 +767,110 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 #undef DV
 }
 
+// 4 heads, f16 keys: 8 tokens x 1024 keys per threadgroup of 4 simdgroups, 256 keys each
+// same number formats and order of sums per score as kernel_lightning_indexer
+// the threadgroups of a key block come first in the grid: they read the same keys, which stay in the cache
+kernel void kernel_lightning_indexer_h4_f16(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short DK = OP_LIGHTNING_INDEXER_DK;
+    constexpr short NH = 4;
+    constexpr short NT = 8;  // tokens per threadgroup
+
+    const int i_stream = tgpig.z;
+    const int i_kv_0   = tgpig.y*1024 + sgitg*256;
+    const int i_batch0 = tgpig.x*NT;
+
+    threadgroup half4   sq4[NT*NH*DK/4];
+    threadgroup half  * sq = (threadgroup half *) sq4;
+    threadgroup float   sw[NT*NH];
+    threadgroup float   sp[4*32*16];
+
+    for (short i = tiitg; i < NT*NH*DK/4; i += 128) {
+        const short ir = i/(DK/4);
+        const int   ib = i_batch0 + ir/NH;
+
+        sq4[i] = ib < args.n_batch ?
+            half4(((device const float4 *) (q + ib*args.nbq2 + i_stream*args.nbq3 + (ir%NH)*args.nbq1))[i%(DK/4)]) : half4(0.0h);
+    }
+
+    if (tiitg < NT*NH) {
+        const int ib = i_batch0 + tiitg/NH;
+
+        sw[tiitg] = ib < args.n_batch ? ((device const float *) (w + ib*args.nbw1 + i_stream*args.nbw3))[tiitg%NH] : 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float * pqk = sp + sgitg*32*16;
+
+    const short it = tiisg/4;
+    const short ic = tiisg%4;
+
+    for (short ik = 0; ik < 256 && i_kv_0 + ik < args.n_kv; ik += 16) {
+        const int i_kv = i_kv_0 + ik;
+
+        device const half * kp = (device const half *) (k + i_kv*args.nbk2 + i_stream*args.nbk3);
+
+        simdgroup_float8x8 mc[4][2];
+        FOR_UNROLL (short a = 0; a < 4; ++a) {
+            mc[a][0] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            mc[a][1] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+
+        FOR_UNROLL (short i = 0; i < DK/8; ++i) {
+            simdgroup_half8x8 mk[2];
+            simdgroup_half8x8 mq[4];
+
+            simdgroup_load(mk[0], kp + 8*i,        DK, 0, true);
+            simdgroup_load(mk[1], kp + 8*i + 8*DK, DK, 0, true);
+
+            FOR_UNROLL (short a = 0; a < 4; ++a) {
+                simdgroup_load(mq[a], sq + a*8*DK + 8*i, DK, 0, false);
+            }
+
+            FOR_UNROLL (short a = 0; a < 4; ++a) {
+                simdgroup_multiply_accumulate(mc[a][0], mq[a], mk[0], mc[a][0]);
+                simdgroup_multiply_accumulate(mc[a][1], mq[a], mk[1], mc[a][1]);
+            }
+        }
+
+        FOR_UNROLL (short a = 0; a < 4; ++a) {
+            simdgroup_store(mc[a][0], pqk + a*8*16,     16, 0, false);
+            simdgroup_store(mc[a][1], pqk + a*8*16 + 8, 16, 0, false);
+        }
+
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int ib = i_batch0 + it;
+
+        if (ib < args.n_batch) {
+            threadgroup const float4 * p4 = (threadgroup const float4 *) pqk + it*NH*4 + ic;
+
+            float4 score = 0.0f;
+
+            FOR_UNROLL (short ih = 0; ih < NH; ++ih) {
+                score += max(p4[ih*4], 0.0f)*sw[it*NH + ih];
+            }
+
+            device const half4  * pm = (device const half4  *) (m   + ib*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3) + i_kv/4 + ic;
+            device       float4 * pd = (device       float4 *) (dst + ib*args.nb1  + i_stream*args.nb3)                    + i_kv/4 + ic;
+
+            *pd = score + (float4) *pm;
+        }
+
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
 
 template<
@@ -841,6 +945,75 @@ kernel void kernel_lightning_indexer(
 
     const int i_batch_0 = tgpig.y*NBPTG;
     const int n_batch   = min((int) NBPTG, args.n_batch - i_batch_0);
+
+    // with few heads, the Q tile has room for the heads of several tokens
+    if (NH <= NHPTG/2) {
+        const short NT = NH == 1 ? NHPTG : (NH == 2 ? NHPTG/2 : NHPTG/NH); // tokens  per Q tile
+        const short NR = NHPTG/NT;                                         // Q rows  per token
+
+        for (short ib = 0; ib < n_batch; ib += NT) {
+            for (short i = tiitg; i < NHPTG*DK4; i += NTG) {
+                const short ir = i/DK4;
+                const short it = ir/NR;
+                const short ih = ir%NR;
+
+                if (ih < NH && ib + it < n_batch) {
+                    device const float4 * q4 = (device const float4 *) (q + (i_batch_0 + ib + it)*args.nbq2 + i_stream*args.nbq3 + ih*args.nbq1);
+
+                    sq4[i] = half4(q4[i%DK4]);
+                } else {
+                    sq4[i] = half4(0.0h);
+                }
+            }
+
+            if (tiitg < NHPTG) {
+                const short it = tiitg/NR;
+                const short ih = tiitg%NR;
+
+                sw[tiitg] = ih < NH && ib + it < n_batch ?
+                    ((device const float *) (w + (i_batch_0 + ib + it)*args.nbw1 + i_stream*args.nbw3))[ih] : 0.0f;
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+            FOR_UNROLL (short i = 0; i < DK8; ++i) {
+                simdgroup_half8x8 mq;
+
+                simdgroup_load(mq, sq + 8*i, DK, 0, false);
+                simdgroup_multiply_accumulate(mqk, mq, mk[i], mqk);
+            }
+
+            threadgroup float * pqk = sqk + sgitg*NHPTG*NKPSG;
+
+            simdgroup_store(mqk, pqk, NKPSG, 0, false);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            const int ik = i_kv + tiisg;
+
+            if (tiisg < NKPSG && ik < args.n_kv) {
+                for (short it = 0; it < NT && ib + it < n_batch; ++it) {
+                    const int i_batch = i_batch_0 + ib + it;
+
+                    float score = 0.0f;
+
+                    for (short ih = 0; ih < NR; ++ih) {
+                        score += max(pqk[(it*NR + ih)*NKPSG + tiisg], 0.0f)*sw[it*NR + ih];
+                    }
+
+                    device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
+                    device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3);
+
+                    pd[ik] = score + (float) pm[ik];
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        return;
+    }
 
     for (short ib = 0; ib < n_batch; ++ib) {
         const int i_batch = i_batch_0 + ib;
