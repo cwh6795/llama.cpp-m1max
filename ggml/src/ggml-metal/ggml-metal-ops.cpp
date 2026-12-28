@@ -4458,6 +4458,30 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_kv_max_padded =*/ n_kv_max_padded,
         };
 
+        // the listed KV rows are the same for all heads: use matrix multiplications
+        if (use_sparse && props_dev->has_simdgroup_mm && kv_type == GGML_TYPE_F16 && ne00 == 256 && ne20 == 256 &&
+            ne02 % 16 == 0 && ne12 == 1 && ne32 == 1 && !has_bias && !has_scap && !has_sinks) {
+            auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mm(lib);
+
+            if (ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 128) {
+                ggml_metal_encoder_set_pipeline(enc, pipeline);
+                ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+                ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
+                ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+                ggml_metal_encoder_set_buffer  (enc, bid_dst,  5);
+                ggml_metal_encoder_set_buffer  (enc, bid_idx,  6);
+
+                // queries, scores, gathered rows, diagonals, indices, mask
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, 16*256*2 + 16*32*4 + 4*8*64*2 + 2*64*4 + 32*4 + 32*2, 0);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02/16, ne03, 128, 1, 1);
+
+                return 1;
+            }
+        }
+
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));

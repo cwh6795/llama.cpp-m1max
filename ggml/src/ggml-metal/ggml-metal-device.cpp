@@ -2106,6 +2106,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mm(ggml_metal_library_t lib) {
+    const char * name = "kernel_flash_attn_ext_sparse_mm_f16_dk256_dv256";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
         ggml_metal_library_t lib,
         const ggml_tensor * op) {
@@ -2114,7 +2125,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
 
     char name[256];
 
-    snprintf(name, 256, "kernel_flash_attn_ext_vec_idx");
+    // rows of whole blocks of 128 entries
+    const bool b128 = op->src[3]->ne[0] % 128 == 0 && op->src[3]->nb[1] % 8 == 0;
+
+    snprintf(name, 256, b128 ? "kernel_flash_attn_ext_vec_idx_b128" : "kernel_flash_attn_ext_vec_idx");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

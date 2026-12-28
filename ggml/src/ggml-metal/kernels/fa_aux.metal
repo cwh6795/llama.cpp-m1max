@@ -285,6 +285,257 @@ kernel void kernel_flash_attn_ext_blk(
 // compress the finite entries of each KQ mask row into a list of KV indices (ascending order),
 // padded with -1 up to n_kv_max_padded (a multiple of OP_FLASH_ATTN_EXT_VEC_NCPSG)
 // one threadgroup per mask row; the mask remains the single source of truth for the values
+// sparse attention with matrix multiplications
+//
+// each threadgroup computes 16 heads of a single token. K, V and the mask have no head dimension, so the KV rows in the
+// index list of the token are the same for all heads: they are gathered once and multiplied with all heads together
+//
+//   for each chunk of 128 listed rows:
+//     P = Q*K^T              the simdgroups split the rows
+//     online softmax of P    the simdgroups split the heads
+//     O = diag(ms)*O + P*V   the simdgroups split the columns of V, O stays in registers
+//
+// same number formats as kernel_flash_attn_ext_vec: Q, K, V are f16, everything else is f32
+#define SMM_NH 16  // heads
+#define SMM_NC 32 // cells per step
+#define SMM_GR  8 // rows per simdgroup
+#define SMM_D  256 // head size
+
+// gather 8 rows of 64 values from the KV cache
+static inline void smm_gather(
+        threadgroup half4 * dst,
+        device const char * src,
+        uint64_t nb1,
+        threadgroup const int * idx,
+        short col,
+        ushort tiisg) {
+    const short r = tiisg*SMM_GR/32;
+    const short c = (tiisg%(32/SMM_GR))*(SMM_GR/2);
+
+    const int i = idx[r];
+
+    if (i >= 0) {
+        device const half4 * p = (device const half4 *) (src + i*nb1) + col/4 + c;
+        FOR_UNROLL (short j = 0; j < SMM_GR/2; ++j) {
+            dst[r*16 + c + j] = p[j];
+        }
+    } else {
+        FOR_UNROLL (short j = 0; j < SMM_GR/2; ++j) {
+            dst[r*16 + c + j] = 0.0h;
+        }
+    }
+}
+
+kernel void kernel_flash_attn_ext_sparse_mm_f16_dk256_dv256(
+        constant ggml_metal_kargs_flash_attn_ext_vec & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device       char * dst,
+        device const int  * idx,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int iq1 = tgpig[0];        // token
+    const int iq2 = tgpig[1]*SMM_NH; // the first head
+    const int iq3 = tgpig[2];
+
+    q += iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+
+    const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+    k += ikv3*args.nb13;
+    v += ikv3*args.nb23;
+
+    device const half * pm = (device const half *) (mask + iq1*args.nb31 + (iq3%args.ne33)*args.nb33);
+
+    idx += ((int64_t)(iq3%args.ne33)*args.ne31 + iq1)*args.n_kv_max_padded;
+
+    threadgroup half  * sq = (threadgroup half  *) (shmem);                                                  // [SMM_NH][SMM_D]
+    threadgroup float * sp = (threadgroup float *) (sq + SMM_NH*SMM_D);                                      // [SMM_NH][SMM_NC]
+    threadgroup half  * sg = (threadgroup half  *) (sp + SMM_NH*SMM_NC) + sgitg*SMM_GR*64;                       // [16][64] per simdgroup
+    threadgroup float * sd = (threadgroup float *) ((threadgroup half *) (sp + SMM_NH*SMM_NC) + 4*SMM_GR*64);    // [2][8][8] diagonal
+    threadgroup int   * si = (threadgroup int   *) (sd + 2*64);                                              // [SMM_NC]
+    threadgroup half  * sm = (threadgroup half  *) (si + SMM_NC);                                            // [SMM_NC]
+
+    // the queries
+    for (short i = tiitg; i < SMM_NH*SMM_D/4; i += 128) {
+        ((threadgroup half4 *) sq)[i] = (half4) ((device const float4 *) (q + (i/(SMM_D/4))*args.nb02))[i%(SMM_D/4)];
+    }
+
+    sd[tiitg] = 0.0f;
+
+    simdgroup_float8x8 lo[2][8];
+    FOR_UNROLL (short h = 0; h < 2; ++h) {
+        FOR_UNROLL (short c = 0; c < 8; ++c) {
+            lo[h][c] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+
+    // softmax state of the 4 heads of this simdgroup
+    float S[4];
+    float M[4];
+    FOR_UNROLL (short h = 0; h < 4; ++h) {
+        S[h] = 0.0f;
+        M[h] = -FLT_MAX/2;
+    }
+
+    const short h0 = sgitg*4;
+
+    for (int ic = 0; ic < args.n_kv_max_padded; ic += SMM_NC) {
+        // the list is compact, the padding (-1) is at the end
+        if (idx[ic] < 0) {
+            break;
+        }
+
+        if (tiitg < SMM_NC) {
+            const int i = ic + tiitg < args.n_kv_max_padded ? idx[ic + tiitg] : -1;
+
+            si[tiitg] = i;
+            sm[tiitg] = i >= 0 ? pm[i] : -MAXHALF;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // P = Q*K^T, 32 rows per simdgroup
+        FOR_UNROLL (short r = 0; r < SMM_NC/4/SMM_GR; ++r) {
+            const short r0 = sgitg*(SMM_NC/4) + r*SMM_GR;
+
+            simdgroup_float8x8 mp[2][SMM_GR/8];
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                FOR_UNROLL (short g = 0; g < SMM_GR/8; ++g) {
+                    mp[h][g] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                }
+            }
+
+            for (short c = 0; c < SMM_D; c += 64) {
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                smm_gather((threadgroup half4 *) sg, k, args.nb11, si + r0, c, tiisg);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                FOR_UNROLL (short j = 0; j < 8; ++j) {
+                    simdgroup_half8x8 mq[2];
+                    simdgroup_half8x8 mk[SMM_GR/8];
+
+                    simdgroup_load(mq[0], sq + c + j*8,           SMM_D);
+                    simdgroup_load(mq[1], sq + c + j*8 + 8*SMM_D, SMM_D);
+
+                    FOR_UNROLL (short g = 0; g < SMM_GR/8; ++g) {
+                        simdgroup_load(mk[g], sg + j*8 + g*8*64, 64, ulong2(0, 0), true);
+                    }
+
+                    FOR_UNROLL (short g = 0; g < SMM_GR/8; ++g) {
+                        simdgroup_multiply_accumulate(mp[0][g], mq[0], mk[g], mp[0][g]);
+                        simdgroup_multiply_accumulate(mp[1][g], mq[1], mk[g], mp[1][g]);
+                    }
+                }
+            }
+
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                FOR_UNROLL (short g = 0; g < SMM_GR/8; ++g) {
+                    simdgroup_store(mp[h][g], sp + h*8*SMM_NC + r0 + g*8, SMM_NC);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // online softmax, 4 heads per simdgroup
+        FOR_UNROLL (short h = 0; h < 4; ++h) {
+            threadgroup float * p = sp + (h0 + h)*SMM_NC + tiisg;
+
+            float s[SMM_NC/32];
+            float mx = M[h];
+            FOR_UNROLL (short j = 0; j < SMM_NC/32; ++j) {
+                s[j] = fma(p[j*32], args.scale, (float) sm[j*32 + tiisg]);
+                mx = max(mx, s[j]);
+            }
+
+            const float m = M[h];
+
+            M[h] = simd_max(mx);
+
+            const float ms = exp(m - M[h]);
+
+            float sum = 0.0f;
+            FOR_UNROLL (short j = 0; j < SMM_NC/32; ++j) {
+                const float vs = exp(s[j] - M[h]);
+                sum += vs;
+                p[j*32] = vs;
+            }
+
+            S[h] = S[h]*ms + simd_sum(sum);
+
+            if (tiisg == 0) {
+                sd[((h0 + h)/8)*64 + ((h0 + h)%8)*9] = ms;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O = diag(ms)*O + P*V, 64 columns per simdgroup
+        FOR_UNROLL (short h = 0; h < 2; ++h) {
+            simdgroup_float8x8 md;
+            simdgroup_load(md, sd + h*64, 8);
+
+            FOR_UNROLL (short c = 0; c < 8; ++c) {
+                simdgroup_multiply(lo[h][c], md, lo[h][c]);
+            }
+        }
+
+        for (short r = 0; r < SMM_NC; r += SMM_GR) {
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            smm_gather((threadgroup half4 *) sg, v, args.nb21, si + r, sgitg*64, tiisg);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+
+            simdgroup_float8x8 mp[2][SMM_GR/8];
+            FOR_UNROLL (short h = 0; h < 2; ++h) {
+                FOR_UNROLL (short g = 0; g < SMM_GR/8; ++g) {
+                    simdgroup_load(mp[h][g], sp + h*8*SMM_NC + r + g*8, SMM_NC);
+                }
+            }
+
+            FOR_UNROLL (short c = 0; c < 8; ++c) {
+                FOR_UNROLL (short g = 0; g < SMM_GR/8; ++g) {
+                    simdgroup_half8x8 mv;
+                    simdgroup_load(mv, sg + c*8 + g*8*64, 64);
+
+                    simdgroup_multiply_accumulate(lo[0][c], mp[0][g], mv, lo[0][c]);
+                    simdgroup_multiply_accumulate(lo[1][c], mp[1][g], mv, lo[1][c]);
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // O = diag(1/S)*O
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        FOR_UNROLL (short h = 0; h < 4; ++h) {
+            sd[((h0 + h)/8)*64 + ((h0 + h)%8)*9] = S[h] == 0.0f ? 0.0f : 1.0f/S[h];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float * dst1 = (device float *) dst + ((int64_t) (iq3*args.ne2 + iq1)*args.ne1 + iq2)*SMM_D + sgitg*64;
+
+    FOR_UNROLL (short h = 0; h < 2; ++h) {
+        simdgroup_float8x8 md;
+        simdgroup_load(md, sd + h*64, 8);
+
+        FOR_UNROLL (short c = 0; c < 8; ++c) {
+            simdgroup_multiply(lo[h][c], md, lo[h][c]);
+            simdgroup_store(lo[h][c], dst1 + h*8*SMM_D + c*8, SMM_D);
+        }
+    }
+}
+
 kernel void kernel_flash_attn_ext_vec_idx(
         constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
         device const half * mask,
@@ -383,6 +634,90 @@ kernel void kernel_flash_attn_ext_vec_idx(
     // pad the tail of the list with -1
     const int count = min(total, args.n_kv_max);
     for (int i = count + tiitg; i < args.n_kv_max_padded; i += ntg.x) {
+        pidx[i] = -1;
+    }
+}
+
+// same lists as kernel_flash_attn_ext_vec_idx, for mask rows with a multiple of 128 entries
+// each simdgroup reads its slice of the mask row 128 contiguous entries at a time
+kernel void kernel_flash_attn_ext_vec_idx_b128(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const char * mask,
+        device       int  * idx,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    constexpr short NB = 128;
+
+    const int i1 = tgpig[0];
+    const int i2 = tgpig[1];
+    const int i3 = tgpig[2];
+
+    device const ushort4 * pm   = (device const ushort4 *) (mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
+    device       int     * pidx = idx + (((int64_t)i3*args.ne32 + i2)*args.ne31 + i1)*args.n_kv_max_padded;
+
+    const short nsg = ntg.x/32;
+
+    const int nb = args.ne30/NB;
+    const int q  = nb/nsg;
+    const int r  = nb%nsg;
+
+    // blocks of this simdgroup
+    const int b0 = q*sgitg + min((int) sgitg, r);
+    const int b1 = b0 + q + (sgitg < r ? 1 : 0);
+
+    int4 cnt4 = 0;
+    for (int b = b0; b < b1; ++b) {
+        cnt4 += select(int4(0), int4(1), (pm[b*(NB/4) + tiisg] & 0x7C00) != 0x7C00);
+    }
+
+    threadgroup int tcount[8];
+
+    const int sg_sum = simd_sum(cnt4[0] + cnt4[1] + cnt4[2] + cnt4[3]);
+    if (tiisg == 0) {
+        tcount[sgitg] = sg_sum;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int total = 0;
+    int base  = 0;
+    for (short s = 0; s < nsg; ++s) {
+        base  += s < sgitg ? tcount[s] : 0;
+        total += tcount[s];
+    }
+
+    // write the finite positions in order; if the hint is violated, keep only the first n_kv_max entries
+    const int end = min(base + sg_sum, args.n_kv_max);
+
+    for (int b = b0; b < b1 && base < end; ++b) {
+        const bool4 f = (pm[b*(NB/4) + tiisg] & 0x7C00) != 0x7C00;
+
+        const int c = (int) f[0] + (int) f[1] + (int) f[2] + (int) f[3];
+        const int n = simd_sum(c);
+
+        if (n == 0) {
+            continue;
+        }
+
+        int j = base + simd_prefix_exclusive_sum(c);
+
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            if (f[i]) {
+                if (j < args.n_kv_max) {
+                    pidx[j] = b*NB + tiisg*4 + i;
+                }
+                ++j;
+            }
+        }
+
+        base += n;
+    }
+
+    // pad the tail of the list with -1
+    for (int i = min(total, args.n_kv_max) + tiitg; i < args.n_kv_max_padded; i += ntg.x) {
         pidx[i] = -1;
     }
 }
