@@ -1012,7 +1012,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
         (has_tensor ? tsrc0 == GGML_TYPE_F32 : tsrc0 != GGML_TYPE_BF16);
 
-    const bool prec_f32 = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
+    // before Apple9 bfloat is emulated: f32 operands are both faster and more accurate for bf16 weights
+    const bool slow_bf16 = !has_tensor && tsrc0 == GGML_TYPE_BF16 && props_dev->gpu_family > 0 && props_dev->gpu_family < 9;
+
+    const bool prec_f32 = (ggml_prec_get_src(op, 1) == GGML_PREC_F32 || slow_bf16) && tsrc1 == GGML_TYPE_F32;
 
     const bool bc_out = has_tensor
         ? (op->ne[0] % NRA != 0 || op->ne[1] % NRB != 0)
