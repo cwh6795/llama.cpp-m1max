@@ -303,6 +303,55 @@ static bool ggml_metal_fusion_check_concat_trans(
            !ggml_metal_fusion_overlap(res, ab->src[1])  && !ggml_metal_fusion_overlap(res, abc->src[1]);
 }
 
+// MUL_MAT + MUL_MAT + ADD: streams[3, n] = mix[3, 3]*streams[3, n] + w[1, 3]*update[1, n]
+static bool ggml_metal_fusion_check_stream_write(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    // the two products are independent, so the chain checks of the safe patterns do not apply
+    const int outputs[1] = { node_idxs[idx + 2] };
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1)) {
+        return false;
+    }
+
+    const ggml_tensor * mix = nodes[0];
+    const ggml_tensor * upd = nodes[1];
+    const ggml_tensor * add = nodes[2];
+
+    if (add->src[0] != mix || add->src[1] != upd || !ggml_are_same_shape(mix, upd) || !ggml_are_same_shape(mix, add)) {
+        return false;
+    }
+
+    if (mix->src[0]->ne[0] != 3 || mix->src[0]->ne[1] != 3 || upd->src[0]->ne[0] != 1 || mix->src[1]->ne[1] % 4 != 0 || ggml_nrows(add) != add->ne[1]) {
+        return false;
+    }
+
+    const ggml_tensor * w = mix->src[0];
+    if ((w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_BF16) || !ggml_is_contiguous(w)) {
+        return false;
+    }
+
+    for (const ggml_tensor * t : { mix, upd, add, (const ggml_tensor *) mix->src[1], (const ggml_tensor *) upd->src[0], (const ggml_tensor *) upd->src[1] }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+
+    if (ggml_get_src_scale(mix, 0) != nullptr || ggml_get_src_scale(upd, 0) != nullptr) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
+        return true;
+    }
+
+    return !ggml_metal_fusion_overlap(add, mix->src[0]) && !ggml_metal_fusion_overlap(add, upd->src[0]) && !ggml_metal_fusion_overlap(add, upd->src[1]) &&
+        (add->data == mix->src[1]->data || !ggml_metal_fusion_overlap(add, mix->src[1]));
+}
+
 // ADD x N: each ADD reads the previous ADD as src0, and all addends must share layout and buffer
 static bool ggml_metal_fusion_check_add_chain(
         const ggml_metal_fusion       * fusion,
@@ -992,6 +1041,8 @@ static const std::vector<ggml_op> ops_moe_reduce_10 = {
 
 static const std::vector<ggml_op> ops_concat_trans = { GGML_OP_CONCAT, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_TRANSPOSE, GGML_OP_CONCAT };
 
+static const std::vector<ggml_op> ops_stream_write = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD };
+
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
@@ -1047,6 +1098,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_TANH_RELU_SQR, ops_tanh_relu_sqr, {}, false, ggml_metal_fusion_check_tanh_relu_sqr },
 
     { GGML_METAL_FUSION_CONCAT_TRANS, ops_concat_trans, {}, true, ggml_metal_fusion_check_concat_trans },
+
+    { GGML_METAL_FUSION_STREAM_WRITE, ops_stream_write, {}, true, ggml_metal_fusion_check_stream_write },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 };

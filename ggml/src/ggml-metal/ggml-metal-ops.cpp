@@ -3157,8 +3157,44 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_stream_write(ggml_metal_op_t ctx, int idx) {
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    int n_fuse = 1;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+    if (!fusion || ggml_metal_fusion_get_id(fusion) != GGML_METAL_FUSION_STREAM_WRITE) {
+        return 0;
+    }
+
+    const ggml_tensor * mix = ctx->node(idx);
+    const ggml_tensor * upd = ctx->node(idx + 1);
+    const ggml_tensor * dst = ctx->node(idx + 2);
+
+    ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_top_k_split(ctx->lib, "kernel_stream_write_f32"));
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mix->src[0]), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mix->src[1]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(upd->src[0]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(upd->src[1]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),         4);
+
+    int32_t mix_bf16 = mix->src[0]->type == GGML_TYPE_BF16;
+    ggml_metal_encoder_set_bytes   (enc, &mix_bf16, sizeof(mix_bf16),           5);
+
+    const int64_t n4 = dst->ne[1]/4;
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n4 + 255)/256, 1, 1, 256, 1, 1);
+
+    ctx->count_fusions(fusion);
+
+    return n_fuse;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    if (const int n = ggml_metal_op_stream_write(ctx, idx)) {
+        return n;
+    }
 
     const int n_fuse = ggml_metal_op_mul_mat_impl(ctx, idx);
 

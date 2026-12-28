@@ -44,6 +44,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_TANH_RELU_SQR, // SCALE + TANH + SCALE + RELU + SQR (soft-clamped squared relu)
     GGML_METAL_FUSION_CONCAT_TRANS, // CONCAT + CONCAT + CONCAT (state and transposed Q, K, V parts of a convolution input)
+    GGML_METAL_FUSION_STREAM_WRITE, // MUL_MAT + MUL_MAT + ADD (mix 3 residual streams and add an update)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
 } ggml_metal_fusion_id;
 

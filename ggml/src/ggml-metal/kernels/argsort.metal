@@ -428,6 +428,40 @@ kernel void kernel_top_k_f32_i32(
     }
 }
 
+// streams[3, n] = mix[3, 3]*streams[3, n] + w[3]*update[n], 4 columns per thread
+kernel void kernel_stream_write_f32(
+        device const void          * mix,
+        device const packed_float4 * src,
+        device const float         * w,
+        device const packed_float4 * upd,
+        device       packed_float4 * dst,
+        constant     int           & mix_bf16,
+        uint tpig[[thread_position_in_grid]]) {
+    // the bf16 values are widened exactly, all the math is in f32
+    float m[9];
+    FOR_UNROLL (short i = 0; i < 9; ++i) {
+        m[i] = mix_bf16 ? as_type<float>((uint) ((device const ushort *) mix)[i] << 16) : ((device const float *) mix)[i];
+    }
+
+    const float4 s0 = src[3*tpig + 0];
+    const float4 s1 = src[3*tpig + 1];
+    const float4 s2 = src[3*tpig + 2];
+
+    const float4 u = upd[tpig];
+
+    const float4 x = float4(s0[0], s0[3], s1[2], s2[1]);
+    const float4 y = float4(s0[1], s1[0], s1[3], s2[2]);
+    const float4 z = float4(s0[2], s1[1], s2[0], s2[3]);
+
+    const float4 a = (m[0]*x + m[1]*y + m[2]*z) + w[0]*u;
+    const float4 b = (m[3]*x + m[4]*y + m[5]*z) + w[1]*u;
+    const float4 c = (m[6]*x + m[7]*y + m[8]*z) + w[2]*u;
+
+    dst[3*tpig + 0] = float4(a[0], b[0], c[0], a[1]);
+    dst[3*tpig + 1] = float4(b[1], c[1], a[2], b[2]);
+    dst[3*tpig + 2] = float4(c[2], a[3], b[3], c[3]);
+}
+
 // top-k of a single long row, split over many threadgroups
 // same radix-select and same selected set as kernel_top_k_f32_i32, the kept elements are written in column order
 //
