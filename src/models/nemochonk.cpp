@@ -221,8 +221,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     auto * inp = build_inp_mem_hybrid();
     auto * ids = build_inp_out_ids();
-    auto * x = draft ? build_mtp(inp) : build_trunk(inp);
-    if (crop_before_nextn(ids)) {
+    auto * x = draft ? build_mtp(inp) : build_trunk(inp, ids);
+    if (draft && crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
     res->t_h_nextn = x;
@@ -235,14 +235,19 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     cb(res->t_logits, "result_output", -1);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
+// returns only the rows of ids when they are cropped before the nextn hidden state
+ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp, ggml_tensor * ids) {
+    const bool crop = crop_before_nextn(ids);
+    bool cropped = false;
+
     auto * x = build_inp_embd(model.tok_embd);
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    int64_t n_rows = n_tokens;
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
         auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_rows), norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
@@ -261,6 +266,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         } else {
             cur = build_mqa(inp, cur, il);
         }
+        // past the last state update only the output rows are needed
+        if (il == n_layer - 1 && !shortcut && crop) {
+            cur     = ggml_get_rows(ctx0, cur, ids);
+            streams = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, streams, n_stream*n_embd, n_tokens), ids);
+            n_rows  = ids->ne[0];
+            streams = ggml_reshape_2d(ctx0, streams, n_stream, n_embd*n_rows);
+            cropped = true;
+        }
         write(l.hc_attn_mix, l.hc_attn_write, cur);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
@@ -278,7 +291,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
         cb(streams, "l_out", il);
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    x = read(model.hc_head_read, model.output_norm, -1);
+    return crop && !cropped ? ggml_get_rows(ctx0, x, ids) : x;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid * inp) {
