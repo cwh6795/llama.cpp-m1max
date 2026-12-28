@@ -1384,7 +1384,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
 
     const char * infix = use_tensor ? "_tensor" : "";
-    const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
+    // before Apple9 bfloat is emulated: half is faster there, and it has more mantissa bits
+    // half has a smaller range, so an explicit request for bf16 keeps the bf16 kernel
+    const bool use_half = props_dev->has_bfloat && !use_tensor && !prec_f32 && ggml_prec_get_src(op, 1) != GGML_PREC_BF16 && props_dev->gpu_family > 0 && props_dev->gpu_family < 9 &&
+        tsrc0 == GGML_TYPE_MXFP4 && tsrc1 == GGML_TYPE_F32;
+
+    const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : (use_half ? "_half" : ""));
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d", base, bc_inp);
 

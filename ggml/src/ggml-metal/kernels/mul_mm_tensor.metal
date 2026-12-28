@@ -290,8 +290,8 @@ kernel void kernel_mul_mm_id_tensor(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const int tile = tgpig.x; // entry tile, described by the prepass
-    const int r0   = tgpig.y*NR0;
+    const int tile = tgpig.y; // entry tile, described by the prepass
+    const int r0   = tgpig.x*NR0;
 
     device const uint32_t * tpe_u32 = (device const uint32_t *) (htpe);
     device const int32_t  * ids_i32 = (device const int32_t  *) (hids);
