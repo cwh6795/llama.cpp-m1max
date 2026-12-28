@@ -1503,6 +1503,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
+                // more rows per simdgroup when the rows divide evenly: 8 for short rows, else 6
+                const int nr0_id = ne00 <= N_R0_ID_SHORT_MAX ? 8 : 6;
+                if (ne01 % (nr0_id*nsg) == 0) {
+                    suffix = nr0_id == 8 ? "_r8" : "_r6";
+                    nr0 = nr0_id;
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {

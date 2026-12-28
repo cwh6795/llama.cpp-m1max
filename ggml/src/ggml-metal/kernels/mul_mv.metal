@@ -3277,6 +3277,71 @@ void kernel_mul_mv_mxfp4_f32_impl(
     }
 }
 
+// same formats as kernel_mul_mv_mxfp4_f32_impl for the experts of one token, src0 rows and src1 are packed:
+//  - a lane handles 4 bytes (8 weights), so that a step covers 8 blocks and short rows leave no idle lanes
+//  - the e2m1 values are decoded two per 32-bit word: the 3 magnitude bits go to bits 9..11 and the sign to bit 15
+//    of each half, which is the exact value scaled by 2^-14 (see e2m1_dq1)
+template<int NR0, typename args_t>
+void kernel_mul_mv_mxfp4_f32_rows_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+
+    constexpr uint MAG = 0x0E000E00u;
+    constexpr uint SGN = 0x80008000u;
+
+    const int first_row = (tgpig.x*NSG + sgitg)*NR0;
+
+    device const uchar * x = (device const uchar *) (src0 + first_row*args.nb01);
+    device const float * y = (device const float *) (src1 + tgpig.y*args.nb11);
+
+    const int nb = args.ne00/QK_MXFP4;
+
+    const short ix = tiisg/4; // block
+    const short it = tiisg%4; // 4 bytes of the block
+
+    float sumf[NR0] = { 0.f };
+
+    for (int ib = ix; ib < nb; ib += 8) {
+        device const float4 * y4 = (device const float4 *) (y + ib*QK_MXFP4) + it;
+
+        const float4 yl = y4[0]; // low  nibbles
+        const float4 yh = y4[4]; // high nibbles
+
+        device const uchar * xb = x + ib*sizeof(block_mxfp4);
+
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            const uint w = as_type<uint>(uchar4(*((device const packed_uchar4 *) (xb + 1) + it)));
+
+            float2 a, b;
+            a =     yl.xz*float2(as_type<half2>(((w << 9) & MAG) | ((w << 12) & SGN)));
+            b =     yl.yw*float2(as_type<half2>(((w << 1) & MAG) | ((w <<  4) & SGN)));
+            a = fma(yh.xz,float2(as_type<half2>(((w << 5) & MAG) | ((w <<  8) & SGN))), a);
+            b = fma(yh.yw,float2(as_type<half2>(((w >> 3) & MAG) | ( w        & SGN))), b);
+
+            // 16384 undoes the 2^-14 of the decode
+            sumf[row] += (e8m0_to_fp32(xb[0])*16384.0f) * ((a[0] + b[0]) + (a[1] + b[1]));
+
+            xb += args.nb01;
+        }
+    }
+
+    device float * dst_f32 = (device float *) dst + (uint64_t)tgpig.y*args.ne0;
+
+    for (int row = 0; row < NR0; ++row) {
+        const float sum_all = simd_sum(sumf[row]);
+        if (tiisg == 0 && first_row + row < args.ne0) {
+            dst_f32[first_row + row] = sum_all;
+        }
+    }
+}
+
 [[host_name("kernel_mul_mv_mxfp4_f32")]]
 kernel void kernel_mul_mv_mxfp4_f32(
         constant ggml_metal_kargs_mul_mv & args,
@@ -3673,6 +3738,8 @@ template [[host_name("kernel_mul_mv_id_q5_0_f32")]]    kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_1, N_R0_Q5_1>>>;
 
 template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
+template [[host_name("kernel_mul_mv_id_mxfp4_f32_r6")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_rows_impl<6>>>;
+template [[host_name("kernel_mul_mv_id_mxfp4_f32_r8")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_rows_impl<8>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
 
 template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
