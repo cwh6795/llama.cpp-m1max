@@ -202,6 +202,39 @@ static bool ggml_metal_fusion_check_ssm_conv_silu(
     return true;
 }
 
+// SCALE + TANH + SCALE + RELU + SQR: element-wise chain computed in one pass
+static bool ggml_metal_fusion_check_tanh_relu_sqr(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    if (ggml_get_unary_op(nodes[1]) != GGML_UNARY_OP_TANH ||
+        ggml_get_unary_op(nodes[3]) != GGML_UNARY_OP_RELU) {
+        return false;
+    }
+
+    // every step must be f32 so that skipping the intermediate stores does not change the rounding
+    const ggml_tensor * x = nodes[0]->src[0];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) {
+        return false;
+    }
+    for (int i = 0; i < 5; ++i) {
+        if (nodes[i]->type != GGML_TYPE_F32 || !ggml_is_contiguous(nodes[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // ADD x N: each ADD reads the previous ADD as src0, and all addends must share layout and buffer
 static bool ggml_metal_fusion_check_add_chain(
         const ggml_metal_fusion       * fusion,
@@ -846,6 +879,8 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
 
+static const std::vector<ggml_op> ops_tanh_relu_sqr = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR };
+
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
@@ -926,6 +961,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
+    { GGML_METAL_FUSION_TANH_RELU_SQR, ops_tanh_relu_sqr, {}, false, ggml_metal_fusion_check_tanh_relu_sqr },
+
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 };
 
@@ -987,6 +1024,11 @@ void ggml_metal_fusion_add_alloc_deps(
         }
 
         if (best) {
+            // element-wise, safe in place: keep the usual in-place allocation
+            if (best->id == GGML_METAL_FUSION_TANH_RELU_SQR) {
+                i += best_raw - 1;
+                continue;
+            }
             ggml_metal_fusion_add_pattern_alloc_deps(user_data, add_alloc_dep, gf, best, i);
             i += best_raw - 1;
         }

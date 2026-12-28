@@ -899,7 +899,26 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         args.val   = ggml_get_op_params_f32(op, 4); // eps
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_unary(lib, op);
+    int  n_fuse = 1;
+    bool tanh_relu_sqr = false;
+
+    if (op->op == GGML_OP_SCALE && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TANH_RELU_SQR) {
+            n_fuse = n;
+            tanh_relu_sqr = true;
+
+            args.val   = ggml_get_op_params_f32(ctx->node(idx + 2), 0);
+            args.slope = ggml_get_op_params_f32(ctx->node(idx + 2), 1);
+
+            bid_dst = ggml_metal_get_buffer_id(ctx->node(idx + n - 1));
+
+            ctx->count_fusions(fusion);
+        }
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_unary(lib, op, tanh_relu_sqr);
 
     if (pipeline.c4) {
         args.ne00 = ne00/4;
@@ -925,7 +944,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, nk0*ne01, ne02, ne03, nth, 1, 1);
     }
 
-    return 1;
+    return n_fuse;
 }
 
 int ggml_metal_op_glu(ggml_metal_op_t ctx, int idx) {
