@@ -428,6 +428,234 @@ kernel void kernel_top_k_f32_i32(
     }
 }
 
+// top-k of a single long row, split over many threadgroups
+// same radix-select and same selected set as kernel_top_k_f32_i32, the kept elements are written in column order
+//
+// tmp: state [8][2], histograms [4][n_tg][256], counts [n_tg*8][2]
+#define TKS_NSG 8   // simdgroups per threadgroup
+#define TKS_NB  128 // elements per step of a simdgroup
+
+static inline uint4 ggml_top_k_f2ui4(uint4 y) {
+    return select(y | 0x80000000u, ~y, (y & 0x80000000u) != 0u);
+}
+
+static inline device uint * top_k_split_histo_ptr(device uint * tmp, int n_tg, int pass, int itg) {
+    return tmp + 16 + (pass*n_tg + itg)*256;
+}
+
+// high bits of the threshold key and the count still needed, from the histograms of the previous pass
+static inline uint2 top_k_split_state(
+        constant ggml_metal_kargs_top_k_split & args,
+        device uint * tmp,
+        threadgroup uint * h,
+        threadgroup uint * res,
+        int pass,
+        uint itg,
+        ushort tid) {
+    if (pass == 0) {
+        return uint2(0, args.top_k);
+    }
+
+    // the state of the first pass is constant and not stored
+    const uint2 prev = pass == 1 ? uint2(0, args.top_k) : uint2(tmp[2*(pass - 1)], tmp[2*(pass - 1) + 1]);
+
+    uint sum = 0;
+    for (int i = 0; i < args.n_tg; ++i) {
+        sum += top_k_split_histo_ptr(tmp, args.n_tg, pass - 1, i)[tid];
+    }
+    h[tid] = sum;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32) {
+        const uint top = 255 - 8*tid;
+
+        uint s = 0;
+        for (uint j = 0; j < 8; ++j) {
+            s += h[top - j];
+        }
+
+        uint acc = simd_prefix_exclusive_sum(s);
+
+        if (acc < prev[1] && acc + s >= prev[1]) {
+            for (uint j = 0; j < 8; ++j) {
+                if (acc + h[top - j] >= prev[1]) {
+                    res[0] = top - j;
+                    res[1] = acc;
+                    break;
+                }
+                acc += h[top - j];
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint2 cur = uint2(prev[0] | (res[0] << uint(32 - 8*pass)), prev[1] - res[1]);
+
+    if (itg == 0 && tid == 0) {
+        tmp[2*pass]     = cur[0];
+        tmp[2*pass + 1] = cur[1];
+    }
+
+    return cur;
+}
+
+kernel void kernel_top_k_split_histo(
+        constant ggml_metal_kargs_top_k_split & args,
+        device const packed_uint4 * src0,
+        device uint * tmp,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint h[256];
+    threadgroup uint res[2];
+    threadgroup atomic_uint histo[256];
+
+    const int pass = args.pass;
+
+    const uint2 state = top_k_split_state(args, tmp, h, res, pass, tgpig.x, tiitg);
+
+    const uint shift   = 24 - 8*pass;
+    const uint hi_mask = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
+
+    atomic_store_explicit(&histo[tiitg], 0u, memory_order_relaxed);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int nb  = args.ne00/TKS_NB;
+    const int nsg = args.n_tg*TKS_NSG;
+    const int isg = tgpig.x*TKS_NSG + sgitg;
+
+    for (int b = (nb*isg)/nsg; b < (nb*(isg + 1))/nsg; ++b) {
+        const uint4 key = ggml_top_k_f2ui4(uint4(src0[b*(TKS_NB/4) + tiisg]));
+        const bool4 ok  = (key & hi_mask) == state[0];
+        const uint4 bin = (key >> shift) & 0xFFu;
+
+        // most often all elements share the high bits
+        const uint first = simd_broadcast_first(bin[0]);
+        if (simd_all(all(ok) && all(bin == first))) {
+            if (tiisg == 0) {
+                atomic_fetch_add_explicit(&histo[first], (uint) TKS_NB, memory_order_relaxed);
+            }
+            continue;
+        }
+
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            if (ok[i]) {
+                atomic_fetch_add_explicit(&histo[bin[i]], 1u, memory_order_relaxed);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    top_k_split_histo_ptr(tmp, args.n_tg, pass, tgpig.x)[tiitg] = atomic_load_explicit(&histo[tiitg], memory_order_relaxed);
+}
+
+kernel void kernel_top_k_split_count(
+        constant ggml_metal_kargs_top_k_split & args,
+        device const packed_uint4 * src0,
+        device uint * tmp,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    threadgroup uint h[256];
+    threadgroup uint res[2];
+
+    const uint threshold = top_k_split_state(args, tmp, h, res, 4, tgpig.x, tiitg)[0];
+
+    const int nb  = args.ne00/TKS_NB;
+    const int nsg = args.n_tg*TKS_NSG;
+    const int isg = tgpig.x*TKS_NSG + sgitg;
+
+    uint4 ca = 0; // above the threshold
+    uint4 ct = 0; // tied with the threshold
+
+    for (int b = (nb*isg)/nsg; b < (nb*(isg + 1))/nsg; ++b) {
+        const uint4 key = ggml_top_k_f2ui4(uint4(src0[b*(TKS_NB/4) + tiisg]));
+
+        ca += select(uint4(0), uint4(1), key >  threshold);
+        ct += select(uint4(0), uint4(1), key == threshold);
+    }
+
+    const uint sa = simd_sum(ca[0] + ca[1] + ca[2] + ca[3]);
+    const uint st = simd_sum(ct[0] + ct[1] + ct[2] + ct[3]);
+
+    if (tiisg == 0) {
+        device uint * counts = top_k_split_histo_ptr(tmp, args.n_tg, 4, 0);
+
+        counts[2*isg]     = sa;
+        counts[2*isg + 1] = st;
+    }
+}
+
+kernel void kernel_top_k_split_write(
+        constant ggml_metal_kargs_top_k_split & args,
+        device const packed_uint4 * src0,
+        device uint * tmp,
+        device int32_t * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const uint threshold = tmp[8];
+
+    device const uint * counts = top_k_split_histo_ptr(tmp, args.n_tg, 4, 0);
+
+    const int nb  = args.ne00/TKS_NB;
+    const int nsg = args.n_tg*TKS_NSG;
+    const int isg = tgpig.x*TKS_NSG + sgitg;
+
+    uint3 acc = 0; // above before this simdgroup, tied before this simdgroup, above in total
+    for (int i = tiisg; i < nsg; i += 32) {
+        acc[0] += i < isg ? counts[2*i]     : 0;
+        acc[1] += i < isg ? counts[2*i + 1] : 0;
+        acc[2] += counts[2*i];
+    }
+
+    uint pos_a = simd_sum(acc[0]);
+    uint pos_t = simd_sum(acc[1]) + simd_sum(acc[2]);
+
+    for (int b = (nb*isg)/nsg; b < (nb*(isg + 1))/nsg; ++b) {
+        const uint4 key = ggml_top_k_f2ui4(uint4(src0[b*(TKS_NB/4) + tiisg]));
+
+        const bool4 fa = key >  threshold;
+        const bool4 ft = key == threshold;
+
+        if (!simd_any(any(fa || ft))) {
+            continue;
+        }
+
+        const uint na = (uint) fa[0] + (uint) fa[1] + (uint) fa[2] + (uint) fa[3];
+        const uint nt = (uint) ft[0] + (uint) ft[1] + (uint) ft[2] + (uint) ft[3];
+
+        uint ja = pos_a + simd_prefix_exclusive_sum(na);
+        uint jt = pos_t + simd_prefix_exclusive_sum(nt);
+
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            const int32_t col = b*TKS_NB + tiisg*4 + i;
+
+            if (fa[i]) {
+                dst[ja++] = col;
+            } else if (ft[i]) {
+                // with more ties than remaining slots, the lowest indices are kept
+                if (jt < (uint) args.top_k) {
+                    dst[jt] = col;
+                }
+                ++jt;
+            }
+        }
+
+        pos_a += simd_sum(na);
+        pos_t += simd_sum(nt);
+    }
+}
+
+#undef TKS_NSG
+#undef TKS_NB
+
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
 kernel void kernel_topk_moe_f32(
