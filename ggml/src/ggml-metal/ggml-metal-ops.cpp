@@ -4633,10 +4633,16 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    const bool flat = ggml_metal_op_bin_use_flat(op, n_fuse);
+
+    if (flat) {
+        args.ne00 = args.ne10 = args.ne0 = (int32_t) ggml_nelements(op);
+    }
+
     if (pipeline.c4) {
-        args.ne00 = ne00/4;
-        args.ne10 = ne10/4;
-        args.ne0  = ne0/4;
+        args.ne00 /= 4;
+        args.ne10 /= 4;
+        args.ne0  /= 4;
     }
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -4648,7 +4654,7 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     if (pipeline.cnt) {
         const int nth = MIN(256, args.ne0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne0 + nth - 1)/nth, ggml_nrows(op), 1, nth, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (args.ne0 + nth - 1)/nth, flat ? 1 : ggml_nrows(op), 1, nth, 1, 1);
     } else {
         const int nth_max = MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 

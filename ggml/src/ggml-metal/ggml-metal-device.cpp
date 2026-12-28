@@ -2251,10 +2251,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_l
     const char * t1_str = ggml_type_name(op->src[1]->type);
     const char * t_str  = ggml_type_name(op->type);
 
-    const bool is_c4 = (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0) && op->src[0]->type != GGML_TYPE_F8_E4M3;
+    const bool is_flat = ggml_metal_op_bin_use_flat(op, n_fuse);
+
+    // the flat path can start at any element, so the 4-element loads need aligned data
+    const bool is_aligned = ((uintptr_t) op->src[0]->data | (uintptr_t) op->src[1]->data | (uintptr_t) op->data) % 16 == 0;
+
+    const bool is_c4 = is_flat ? ggml_nelements(op) % 4 == 0 && is_aligned :
+        (op->src[0]->ne[0] % 4 == 0) && (op->src[1]->ne[0] % 4 == 0) && op->src[0]->type != GGML_TYPE_F8_E4M3;
 
     const bool is_cb = op->src[0]->ne[0] != op->src[1]->ne[0];
-    const bool is_rb = ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && (ggml_nrows(op->src[1]) == 1) && ggml_nelements(op) < 65536;
+    const bool is_rb = is_flat ||
+        (ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) && (ggml_nrows(op->src[1]) == 1) && ggml_nelements(op) < 65536);
 
     snprintf(base, 256, "kernel_bin_fuse_%s_%s_%s%s", t0_str, t1_str, t_str, is_c4 ? "_4" : "");
     snprintf(name, 256, "%s_op=%d_nf=%d_rb=%d_cb=%d", base, op_num, n_fuse, is_rb, is_cb);

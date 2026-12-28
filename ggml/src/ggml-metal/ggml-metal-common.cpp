@@ -32,6 +32,18 @@ bool ggml_metal_op_mul_mat_use_fwht(const struct ggml_tensor * op, size_t max_tg
            ggml_metal_fwht_supported_size(op->src[1]->ne[0], max_tg_mem);
 }
 
+// one threadgroup per row is very slow for short rows, e.g. the 3-stream hyper-connections of NemoChonk (ne = [3, n_embd*n_tokens])
+bool ggml_metal_op_bin_use_flat(const struct ggml_tensor * op, int n_fuse) {
+    const struct ggml_tensor * a = op->src[0];
+    const struct ggml_tensor * b = op->src[1];
+
+    return n_fuse == 1 &&
+           op->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+           ggml_are_same_shape(a, b) && ggml_are_same_shape(a, op) &&
+           ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(op) &&
+           op->ne[0] < 64 && ggml_nrows(op) > 1 && ggml_nelements(op) <= INT32_MAX;
+}
+
 bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne11 = op->src[1]->ne[1];
