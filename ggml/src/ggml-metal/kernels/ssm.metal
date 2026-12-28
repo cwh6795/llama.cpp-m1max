@@ -160,6 +160,44 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
 }
 
+// each lane handles one row, so that a simdgroup writes 32 consecutive elements of dst per token
+kernel void kernel_ssm_conv_f32_f32_rows_4(
+        constant ggml_metal_kargs_ssm_conv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    const int ir = tgpig.x*32 + tiisg;
+    const int i3 = tgpig.z;
+
+    if (ir >= args.ne01) {
+        return;
+    }
+
+    const float4 c = *(device const float4 *) (src1 + ir*args.nb11);
+
+    const int i2_0 = tgpig.y*32;
+    const int i2_1 = min(i2_0 + 32, (int) args.ne1);
+
+    device const float * s = (device const float *) (src0 + ir*args.nb01 + i3*args.nb02) + i2_0;
+    device       char  * x = dst + ir*args.nb0 + i2_0*args.nb1 + i3*args.nb2;
+
+    // sliding window over the row
+    float4 v = float4(0.0f, s[0], s[1], s[2]);
+
+    for (int i2 = i2_0; i2 < i2_1; ++i2) {
+        v = float4(v[1], v[2], v[3], s[3]);
+
+        const float sumf = dot(v, c);
+
+        *(device float *) x = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+
+        s += 1;
+        x += args.nb1;
+    }
+}
+
 // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part
 // Optimized version: reduces redundant memory loads by having one thread load shared values
 // TAIL == false is the whole-sequence / decode path: token_offset folds away at compile time.

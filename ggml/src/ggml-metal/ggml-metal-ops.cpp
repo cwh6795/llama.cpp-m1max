@@ -1985,7 +1985,17 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
     // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
     const bool use_batched = (ne1 > 1);
 
-    if (use_batched) {
+    if (ne10 == 4 && nb0 == sizeof(float) && ne01 % 32 == 0) {
+        auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_batched(lib, op, 0, (int32_t) ne10, use_silu);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01/32, (ne1 + 31)/32, ne02, 32, 1, 1);
+    } else if (use_batched) {
         // Determine the smallest power of 2 that's >= ne1, but <= 256
         int BATCH_SIZE;
         if      (ne1 > 128) BATCH_SIZE = 256;
