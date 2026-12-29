@@ -981,6 +981,104 @@ kernel void kernel_flash_attn_ext_vec_idx_b128(
     }
 }
 
+// the list of kernel_flash_attn_ext_vec_idx_b128 for a single long mask row, built by several threadgroups:
+// count the finite entries of each simdgroup's slice, then write them behind the slices before it
+kernel void kernel_flash_attn_ext_vec_idx_split_count(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const ushort4 * pm,
+        device       int     * idx,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   ntgg[[threadgroups_per_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    constexpr short NB = 128;
+
+    device uint * counts = (device uint *) (idx + args.n_kv_max_padded);
+
+    const int nb  = args.ne30/NB;
+    const int nsg = ntgg.x*(ntg.x/32);
+    const int isg = tgpig.x*(ntg.x/32) + sgitg;
+
+    const int b0 = (nb*isg)/nsg;
+    const int b1 = (nb*(isg + 1))/nsg;
+
+    int4 cnt4 = 0;
+    for (int b = b0; b < b1; ++b) {
+        cnt4 += select(int4(0), int4(1), (pm[b*(NB/4) + tiisg] & 0x7C00) != 0x7C00);
+    }
+
+    const uint s = simd_sum(cnt4[0] + cnt4[1] + cnt4[2] + cnt4[3]);
+    if (tiisg == 0) {
+        counts[isg] = s;
+    }
+}
+
+kernel void kernel_flash_attn_ext_vec_idx_split_write(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const ushort4 * pm,
+        device       int     * idx,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   ntgg[[threadgroups_per_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    constexpr short NB = 128;
+
+    device uint * counts = (device uint *) (idx + args.n_kv_max_padded);
+
+    const int nb  = args.ne30/NB;
+    const int nsg = ntgg.x*(ntg.x/32);
+    const int isg = tgpig.x*(ntg.x/32) + sgitg;
+
+    const int b0 = (nb*isg)/nsg;
+    const int b1 = (nb*(isg + 1))/nsg;
+
+    uint2 acc = 0; // before this simdgroup, in total
+    for (int i = tiisg; i < nsg; i += 32) {
+        acc[0] += i < isg ? counts[i] : 0;
+        acc[1] += counts[i];
+    }
+
+    int       base  = simd_sum(acc[0]);
+    const int total = simd_sum(acc[1]);
+
+    // if the hint is violated, keep only the first n_kv_max entries
+    const int end = min(base + (int) counts[isg], args.n_kv_max);
+
+    for (int b = b0; b < b1 && base < end; ++b) {
+        const bool4 f = (pm[b*(NB/4) + tiisg] & 0x7C00) != 0x7C00;
+
+        const int c = (int) f[0] + (int) f[1] + (int) f[2] + (int) f[3];
+        const int n = simd_sum(c);
+
+        if (n == 0) {
+            continue;
+        }
+
+        int j = base + simd_prefix_exclusive_sum(c);
+
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            if (f[i]) {
+                if (j < args.n_kv_max) {
+                    idx[j] = b*NB + tiisg*4 + i;
+                }
+                ++j;
+            }
+        }
+
+        base += n;
+    }
+
+    // pad the tail of the list with -1
+    const int nth = ntgg.x*ntg.x;
+    for (int i = min(total, args.n_kv_max) + tgpig.x*ntg.x + tiitg; i < args.n_kv_max_padded; i += nth) {
+        idx[i] = -1;
+    }
+}
+
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
 

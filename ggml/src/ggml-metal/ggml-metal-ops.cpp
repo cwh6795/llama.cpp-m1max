@@ -3857,6 +3857,17 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     return k_size + v_size;
 }
 
+// threadgroups that build the cell list of a single long mask row together, or 0 to use one threadgroup per row
+static int ggml_metal_op_flash_attn_ext_idx_n_tg(const ggml_tensor * op) {
+    const ggml_tensor * m = op->src[3];
+
+    if (ggml_nrows(m) != 1 || m->ne[0] < 16384 || m->ne[0] % 128 != 0) {
+        return 0;
+    }
+
+    return (int) std::min<int64_t>(m->ne[0]/4096, 16);
+}
+
 // size of the sparse index lists: one list of KV indices per mask row,
 // padded with -1 up to a multiple of OP_FLASH_ATTN_EXT_VEC_NCPSG
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
@@ -3872,7 +3883,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
 
     const int n_kv_max_padded = GGML_PAD(n_kv_max, OP_FLASH_ATTN_EXT_VEC_NCPSG);
 
-    return GGML_PAD(sizeof(int32_t)*(size_t) n_kv_max_padded*ne31*ne32*ne33, 16);
+    // the counts of the simdgroups follow the list, see kernel_flash_attn_ext_vec_idx_split_count
+    const int n_counts = 8*ggml_metal_op_flash_attn_ext_idx_n_tg(op);
+
+    return GGML_PAD(sizeof(int32_t)*((size_t) n_kv_max_padded*ne31*ne32*ne33 + n_counts), 16);
 }
 
 // size of the contiguous buffers holding the K/V rows referenced by the kv_rows lists
@@ -4542,17 +4556,37 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.n_kv_max_padded   =*/ n_kv_max_padded,
             };
 
-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+            const int n_tg = ggml_metal_op_flash_attn_ext_idx_n_tg(op);
 
-            ggml_metal_encoder_set_pipeline(enc, pipeline0);
-            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
-            ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
-            ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
+            if (n_tg > 0) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    auto pipeline0 = ggml_metal_library_get_pipeline_top_k_split(lib,
+                            pass == 0 ? "kernel_flash_attn_ext_vec_idx_split_count" : "kernel_flash_attn_ext_vec_idx_split_write");
 
-            int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
-            nth = std::max(32, (nth/32)*32);
+                    if (pass > 0) {
+                        ggml_metal_op_concurrency_reset(ctx);
+                    }
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+                    ggml_metal_encoder_set_pipeline(enc, pipeline0);
+                    ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
+
+                    ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, 256, 1, 1);
+                }
+            } else {
+                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+
+                ggml_metal_encoder_set_pipeline(enc, pipeline0);
+                ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
+
+                int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
+                nth = std::max(32, (nth/32)*32);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+            }
 
             need_sync = true;
         }
