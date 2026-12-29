@@ -191,6 +191,16 @@ struct common_chat_msg_spans {
         return false;
     }
 
+    // the first user message comes right after the system prompt and the tools
+    int32_t first_user_message_pos() const {
+        for (const auto & span : spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                return (int32_t) span.pos;
+            }
+        }
+        return -1;
+    }
+
     int32_t last_user_message_pos() const {
         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
             if (it->role == COMMON_CHAT_ROLE_USER) {
@@ -205,6 +215,7 @@ struct common_chat_msg_delimiter {
     common_chat_role role = COMMON_CHAT_ROLE_UNKNOWN;
     std::string      delimiter;
     llama_tokens     tokens = {};
+    bool             joins_prev = false; // the message that ends here takes this role too
 };
 
 struct common_chat_msg_delimiters {

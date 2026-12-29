@@ -136,7 +136,13 @@ common_chat_msg_spans common_chat_msg_delimiters::split(const llama_tokens & tok
                 continue;
             }
             if (std::equal(d.tokens.begin(), d.tokens.end(), tokens.begin() + i)) {
-                matches.emplace_back(d.role, i);
+                if (d.joins_prev) {
+                    if (!matches.empty()) {
+                        matches.back().first = d.role;
+                    }
+                } else {
+                    matches.emplace_back(d.role, i);
+                }
                 break;
             }
         }
