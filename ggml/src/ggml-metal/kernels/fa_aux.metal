@@ -1124,6 +1124,17 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 #undef DV
 }
 
+// true if a row of the mask hides all of the n cells (n % 4 == 0): cells that are empty or belong to another sequence
+// a visible cell is usually found at once, so this costs next to nothing when there is something to compute
+static inline bool lightning_indexer_hidden(device const half4 * pm, int n) {
+    for (int i = 0; i < n/4; ++i) {
+        if (any(as_type<ushort4>(pm[i]) != ushort4(0xFC00))) { // -INFINITY, compared as bits: fast math may drop the comparison
+            return false;
+        }
+    }
+    return true;
+}
+
 // 4 heads, f16 keys: 8 tokens x 1024 keys per threadgroup of 4 simdgroups, 256 keys each
 // same number formats and order of sums per score as kernel_lightning_indexer
 // the threadgroups of a key block come first in the grid: they read the same keys, which stay in the cache
@@ -1166,6 +1177,31 @@ kernel void kernel_lightning_indexer_h4_f16(
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // the scores of hidden cells are -INFINITY whatever the keys are: do not read the keys of a block without visible cells
+    // only after the barrier above: the simdgroups fill sq together. n_kv % 16 == 0. each lane looks at one row of the mask
+    {
+        const int  n  = min(256, args.n_kv - i_kv_0);
+        const int  ib = i_batch0 + tiisg;
+
+        if (n <= 0) {
+            return;
+        }
+
+        device const char * pm0 = m + (i_stream % args.mask_ne3)*args.nbm3 + i_kv_0*sizeof(half);
+
+        const bool hidden = tiisg >= NT || ib >= args.n_batch || lightning_indexer_hidden((device const half4 *) (pm0 + ib*args.nbm1), n);
+
+        if (simd_all(hidden)) {
+            for (int t = 0; t < NT && i_batch0 + t < args.n_batch; ++t) {
+                device float4 * pd = (device float4 *) (dst + (i_batch0 + t)*args.nb1 + i_stream*args.nb3 + i_kv_0*sizeof(float));
+                for (int i = tiisg; i < n/4; i += 32) {
+                    pd[i] = float4(-INFINITY);
+                }
+            }
+            return;
+        }
+    }
 
     threadgroup float * pqk = sp + sgitg*32*16;
 
@@ -1258,6 +1294,27 @@ kernel void kernel_lightning_indexer_h4_few_f16(
     device const half4 * kp = (device const half4 *) (k + i_kv_0*args.nbk2 + i_stream*args.nbk3) + tiisg;
     device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3) + i_kv_0;
     device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3)                    + i_kv_0;
+
+    // as above: skip a block without visible cells
+    {
+        const int n = min(256, args.n_kv - i_kv_0);
+
+        if (n <= 0) {
+            return;
+        }
+
+        bool hidden = true;
+        for (int i = tiisg; i < n/4 && hidden; i += 32) {
+            hidden = all(as_type<ushort4>(((device const half4 *) pm)[i]) == ushort4(0xFC00));
+        }
+
+        if (simd_all(hidden)) {
+            for (int i = tiisg; i < n/4; i += 32) {
+                ((device float4 *) pd)[i] = float4(-INFINITY);
+            }
+            return;
+        }
+    }
 
     for (short ik = 0; ik < 256 && i_kv_0 + ik < args.n_kv; ik += 16) {
         float mine = 0.0f;

@@ -1557,8 +1557,13 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     // decode with many keys: a kernel for a few tokens
     const bool few = q->ne[2] < 8;
 
+    // the kernels for 4 heads load vectors
+    const auto aligned = [](const ggml_tensor * t, size_t n) {
+        return t->nb[1] % n == 0 && t->nb[2] % n == 0 && t->nb[3] % n == 0 && ggml_metal_get_buffer_id(t).offs % n == 0;
+    };
+
     // 4 heads and packed f16 keys
-    const bool h4 = q->ne[1] == 4 && (!few || k->ne[2] >= 65536) && k->type == GGML_TYPE_F16 && k->ne[2] % 16 == 0 &&
+    const bool h4 = aligned(q, 16) && aligned(w, 16) && aligned(op, 16) && aligned(k, 8) && aligned(m, 8) && q->ne[1] == 4 && (!few || k->ne[2] >= 65536) && k->type == GGML_TYPE_F16 && k->ne[2] % 16 == 0 &&
         k->nb[2] == OP_LIGHTNING_INDEXER_DK*sizeof(ggml_fp16_t);
 
     auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, h4, few);
@@ -3870,7 +3875,8 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
 static int ggml_metal_op_flash_attn_ext_idx_n_tg(const ggml_tensor * op) {
     const ggml_tensor * m = op->src[3];
 
-    if (ggml_nrows(m) != 1 || m->ne[0] < 16384 || m->ne[0] % 128 != 0) {
+    // the kernels load the mask as ushort4
+    if (ggml_nrows(m) != 1 || m->ne[0] < 16384 || m->ne[0] % 128 != 0 || m->nb[1] % 8 != 0 || m->view_offs % 8 != 0) {
         return 0;
     }
 
