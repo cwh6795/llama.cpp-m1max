@@ -50,6 +50,15 @@ Reading was faster than in an empty cache because the list of cells was used fro
 
 A coding agent session of 90 minutes (350K context, 1 run) wrote 38.7 tok/s at 5K tokens, 36.4 at 100K, 35.2 at 200K and 34.5 at 268K. After its automatic compaction (324K -> 8K tokens) it read 528 tok/s and wrote 38.3 again.
 
+Short requests next to a long conversation: three unrelated requests of about 400 tokens in a row, then the next question in a 16K conversation (100K context, 2 slots, `-sps 0.5`, `--cache-ram 0`, thinking low, 1 run each):
+
+| `--slot-min-keep` | reused | read again |
+|---|---|---|
+| 0 (default) | 0 | 16545 |
+| 4096 | 16432 | 11 |
+
+Two short requests at the same moment still clear the conversation when there are only two slots.
+
 With this branch all of `test-backend-ops` passes on this machine (24074/24074). `EPILOGUE_ALIAS` failed once in an earlier run and not in about 140 repeats: its limit is relative to a sum of random numbers that can be close to 0.
 
 ## Limits
