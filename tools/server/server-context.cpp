@@ -2979,13 +2979,73 @@ private:
         return true;
     }
 
+    bool checkpoints_by_role(const server_slot & slot) const {
+        return params_base.n_ctx_checkpoints >= 2 && slot.task->params.message_spans.first_user_message_pos() >= 0;
+    }
+
+    // make room for a checkpoint at n_tokens_new, when the starts of the user messages are known:
+    //  - the start of the first user message (the end of the system prompt) is always kept
+    //  - 2 checkpoints are for the ends of the last prompts, to continue the conversation
+    //  - the others are for the starts of the newest user messages, to go back to them
+    // many short requests (tool calls) can not push out the starts of the user messages this way
+    void make_room_by_role(server_slot & slot, const int64_t n_tokens_new) {
+        const auto & spans = slot.task->params.message_spans;
+        const int64_t first_user_pos = spans.first_user_message_pos();
+
+        const int n_max      = params_base.n_ctx_checkpoints;
+        const int n_max_tail = n_max >= 3 ? 2 : 1;
+        const int n_max_user = n_max - n_max_tail;
+
+        // the new checkpoint is counted first
+        const bool new_is_user = spans.is_user_start(n_tokens_new);
+        int n_tail = new_is_user ? 0 : 1;
+        int n_user = new_is_user ? 1 : 0;
+
+        auto & checkpoints = slot.prompt.checkpoints;
+
+        for (const auto & cur : checkpoints) {
+            if (cur->n_tokens == first_user_pos && cur->n_tokens != n_tokens_new) {
+                n_user++;
+            }
+        }
+
+        // from the newest to the oldest
+        for (auto it = checkpoints.end(); it != checkpoints.begin(); ) {
+            --it;
+            const auto & cur = **it;
+
+            bool keep = false;
+            if (cur.n_tokens == n_tokens_new) {
+                keep = false; // replaced by the new one
+            } else if (cur.n_tokens == first_user_pos) {
+                keep = n_max_user > 0;
+            } else if (spans.is_user_start(cur.n_tokens)) {
+                keep = n_user < n_max_user;
+                n_user += keep;
+            } else {
+                keep = n_tail < n_max_tail;
+                n_tail += keep;
+            }
+
+            if (!keep) {
+                SLT_TRC(slot, "erasing context checkpoint, no room for its kind (n_tokens = %" PRId64 ", new = %" PRId64 ")\n", cur.n_tokens, n_tokens_new);
+                it = checkpoints.erase(it);
+            }
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        const bool by_role = checkpoints_by_role(slot);
+        if (by_role) {
+            make_room_by_role(slot, slot.prompt.n_tokens() - n_tokens_cur);
+        }
+
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
-        {
+        if (!by_role) {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
             int64_t next = n_tokens_new;
@@ -4781,6 +4841,7 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const bool ckpt_by_role  = checkpoints_by_role(slot);
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4846,6 +4907,10 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                // the start of the last user message is saved instead of the first one
+                                if (offset != 4 && ckpt_by_role) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
@@ -4863,7 +4928,7 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + (ckpt_by_role ? 1 : n_ubatch);
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
