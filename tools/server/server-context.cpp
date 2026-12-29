@@ -1571,6 +1571,7 @@ private:
 
         // Necessary similarity of prompt for slot selection
         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+        slot_sched.n_min_keep = params_base.slot_min_keep;
 
         const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 

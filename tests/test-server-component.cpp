@@ -705,8 +705,72 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_select(testing & t) {
+    const auto make_prompt = [](size_t n, llama_token first) {
+        server_prompt res;
+        llama_tokens tokens(n, first);
+        for (size_t i = 0; i < std::min<size_t>(n, 18); i++) {
+            tokens[i] = 1; // the chat template starts all prompts with the same tokens
+        }
+        res.tokens = server_tokens(tokens, false);
+        return res;
+    };
+
+    const auto make_info = [](int id, const server_prompt & prompt, int64_t t_last_used) {
+        server_slot_info res;
+        res.id          = id;
+        res.prompt      = &prompt;
+        res.t_last_used = t_last_used;
+        return res;
+    };
+
+    const auto p_long  = make_prompt(20000, 2);
+    const auto p_long2 = make_prompt(30000, 3);
+    const auto p_short = make_prompt(300, 4);
+    const auto p_edge  = make_prompt(4096, 5);
+    const auto p_empty = make_prompt(0, 6);
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    task.tokens = make_prompt(139, 7).tokens.clone();
+
+    server_slot_sched sched;
+    const auto select = [&](const std::vector<server_slot_info> & slots) {
+        return sched.select(slots, task, {}, nullptr).id_slot;
+    };
+
+    // the long prompt is older than the short one
+    const std::vector<server_slot_info> slots = { make_info(0, p_long, 10), make_info(1, p_short, 20) };
+
+    sched.slot_prompt_similarity = 0.1f;
+    sched.n_min_keep = 4096;
+    t.assert_equal("the template alone is similar enough", 0, select(slots));
+
+    sched.slot_prompt_similarity = 0.5f;
+    sched.n_min_keep = 0;
+    t.assert_equal("disabled: the least recently used slot", 0, select(slots));
+
+    sched.n_min_keep = 4096;
+    t.assert_equal("the short prompt goes first",       1, select(slots));
+    t.assert_equal("an empty slot goes before a short", 2, select({ make_info(0, p_long, 10), make_info(1, p_short, 20), make_info(2, p_empty, 30) }));
+    t.assert_equal("only long prompts: the oldest",     1, select({ make_info(0, p_long, 20), make_info(1, p_long2, 10) }));
+    t.assert_equal("only short prompts: the oldest",    1, select({ make_info(0, p_short, 20), make_info(1, p_short, 10) }));
+    t.assert_equal("N tokens are kept",                 0, select({ make_info(0, p_long, 10), make_info(1, p_edge, 20) }));
+    t.assert_true("free slots for child tasks",         std::vector<int>{ 1, 0 } == sched.get_free_slots(slots, 2, -1));
+
+    {
+        auto busy = slots;
+        busy[1].is_processing = true;
+        t.assert_equal("the short slot is busy", 0, select(busy));
+    }
+
+    // the next turn of the conversation still finds its slot
+    task.tokens = make_prompt(21000, 2).tokens.clone();
+    t.assert_equal("the conversation continues", 0, select(slots));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("select", test_server_slot_sched_select);
 }
 
 //
