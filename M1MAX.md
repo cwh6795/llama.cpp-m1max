@@ -32,13 +32,36 @@ Going back in a conversation (350K context, 12 tool calls per user message, 1 ru
 
 The two runs used conversations of slightly different lengths. With `-ctxcp N` (N >= 4) the newest N-3 user messages can be resumed from. The default of 32 can take 1.7 GiB per slot.
 
+A shorter conversation behind another one of 200K tokens (350K context, 2 slots, unified cache, 15K tokens read, 300 written, 2 runs each):
+
+| | before the block commits | this branch, before the last two commits | empty cache, same build |
+|---|---|---|---|
+| read | 446 / 446 tok/s | 536 / 540 tok/s | 494-497 tok/s |
+| write | 35.3 / 35.3 | 38.3 / 38.4 | 38.4 / 38.5 |
+
+Reading was faster than in an empty cache because the list of cells was used from 16384 cells on there. The next commit uses it from the start (100K context, thinking off for the writing rows, 2 runs for reading, 6 for writing):
+
+| | before | after |
+|---|---|---|
+| read the first 15K tokens | 498 / 499 tok/s | 543 / 543 tok/s |
+| two slots writing at once, 3K + 3K tokens in the cache, sum | 59.7 | 59.9 |
+| 30K + 6K | 54.8 | 58.2 |
+| 30K + 30K | 52.8 | 57.1 |
+
+A coding agent session of 90 minutes (350K context, 1 run) wrote 38.7 tok/s at 5K tokens, 36.4 at 100K, 35.2 at 200K and 34.5 at 268K. After its automatic compaction (324K -> 8K tokens) it read 528 tok/s and wrote 38.3 again.
+
+With this branch all of `test-backend-ops` passes on this machine (24074/24074). `EPILOGUE_ALIAS` failed once in an earlier run and not in about 140 repeats: its limit is relative to a sum of random numbers that can be close to 0.
+
 ## Limits
+
+- `ggml_lightning_indexer_rows` works on CPU and Metal. The checks that make CUDA, Vulkan, SYCL, OpenCL and Hexagon refuse it were not built or tested.
+- Slots do not share the cells of a common prompt with this model.
 
 - Tested with this model and this machine only.
 - Some kernels add in a different order, so answers can differ from upstream. Accuracy was checked against double precision.
 - mxfp4 expert multiplications use half intermediates before Apple9 (largest value 65504). The largest input seen with this model was 124, in a text of about 5.5K tokens. Check the range before using other mxfp4 models.
 - The q8_0 picture encoder works since the f32 change, but it read very small Korean text slightly worse than bf16.
-- The commits are split by feature. Only the last Metal commit and the last source commit were built and tested as a whole.
+- The commits are split by feature. Only the state after the last source commit, and two earlier states, were built and tested as a whole.
 
 ## Build
 
