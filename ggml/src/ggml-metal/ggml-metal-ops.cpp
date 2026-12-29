@@ -3877,12 +3877,18 @@ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
     return k_size + v_size;
 }
 
+// true if the kernels that build the cell lists can load the mask in blocks of 128 entries, as ushort4
+static bool ggml_metal_op_flash_attn_ext_idx_b128(const ggml_tensor * op) {
+    const ggml_tensor * m = op->src[3];
+
+    return m->ne[0] % 128 == 0 && m->nb[1] % 8 == 0 && m->nb[2] % 8 == 0 && m->nb[3] % 8 == 0 && m->view_offs % 8 == 0;
+}
+
 // threadgroups that build the cell list of a single long mask row together, or 0 to use one threadgroup per row
 static int ggml_metal_op_flash_attn_ext_idx_n_tg(const ggml_tensor * op) {
     const ggml_tensor * m = op->src[3];
 
-    // the kernels load the mask as ushort4
-    if (ggml_nrows(m) != 1 || m->ne[0] < 16384 || m->ne[0] % 128 != 0 || m->nb[1] % 8 != 0 || m->view_offs % 8 != 0) {
+    if (ggml_nrows(m) != 1 || m->ne[0] < 16384 || !ggml_metal_op_flash_attn_ext_idx_b128(op)) {
         return 0;
     }
 
@@ -4596,7 +4602,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                     ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, 256, 1, 1);
                 }
             } else {
-                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
+                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op, ggml_metal_op_flash_attn_ext_idx_b128(op));
 
                 ggml_metal_encoder_set_pipeline(enc, pipeline0);
                 ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);

@@ -2187,14 +2187,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_s
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
         ggml_metal_library_t lib,
-        const ggml_tensor * op) {
+        const ggml_tensor * op,
+        bool b128) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
     assert(op->src[3]);
 
     char name[256];
-
-    // rows of whole blocks of 128 entries
-    const bool b128 = op->src[3]->ne[0] % 128 == 0 && op->src[3]->nb[1] % 8 == 0;
 
     snprintf(name, 256, b128 ? "kernel_flash_attn_ext_vec_idx_b128" : "kernel_flash_attn_ext_vec_idx");
 
