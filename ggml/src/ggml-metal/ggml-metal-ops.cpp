@@ -1510,6 +1510,9 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * k = op->src[1];
     const ggml_tensor * w = op->src[2];
     const ggml_tensor * m = op->src[3];
+    const ggml_tensor * r = op->src[4]; // rows of k, optional
+
+    const int64_t n_kv = m->ne[0];
 
     GGML_ASSERT(q->type == GGML_TYPE_F32);
     GGML_ASSERT(k->type == GGML_TYPE_F32  ||
@@ -1528,9 +1531,10 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
 
     ggml_metal_kargs_lightning_indexer args = {
-        /*.n_kv      =*/ (int32_t) k->ne[2],
+        /*.n_kv      =*/ (int32_t) n_kv,
         /*.n_batch   =*/ (int32_t) q->ne[2],
         /*.mask_ne3  =*/ (int32_t) m->ne[3],
+        /*.has_rows  =*/ r != nullptr,
         /*.nb1       =*/ op->nb[1],
         /*.nb3       =*/ op->nb[3],
         /*.nbq1      =*/ q->nb[1],
@@ -1549,6 +1553,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w),  3);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(r ? r : q), 6);
 
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
@@ -1563,7 +1568,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     };
 
     // 4 heads and packed f16 keys
-    const bool h4 = aligned(q, 16) && aligned(w, 16) && aligned(op, 16) && aligned(k, 8) && aligned(m, 8) && q->ne[1] == 4 && (!few || k->ne[2] >= 65536) && k->type == GGML_TYPE_F16 && k->ne[2] % 16 == 0 &&
+    const bool h4 = aligned(q, 16) && aligned(w, 16) && aligned(op, 16) && aligned(k, 8) && aligned(m, 8) && q->ne[1] == 4 && (!few || n_kv >= 65536) && k->type == GGML_TYPE_F16 && n_kv % 16 == 0 &&
         k->nb[2] == OP_LIGHTNING_INDEXER_DK*sizeof(ggml_fp16_t);
 
     auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, h4, few);
@@ -1571,19 +1576,19 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
 
     if (h4 && few) {
-        ggml_metal_encoder_dispatch_threadgroups(enc, (k->ne[2] + 1023)/1024, q->ne[2], q->ne[3], 128, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n_kv + 1023)/1024, q->ne[2], q->ne[3], 128, 1, 1);
 
         return 1;
     }
 
     if (h4) {
-        ggml_metal_encoder_dispatch_threadgroups(enc, (q->ne[2] + 7)/8, (k->ne[2] + 1023)/1024, q->ne[3], 128, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (q->ne[2] + 7)/8, (n_kv + 1023)/1024, q->ne[3], 128, 1, 1);
 
         return 1;
     }
 
     ggml_metal_encoder_dispatch_threadgroups(enc,
-            (k->ne[2] + nkptg - 1)/nkptg,
+            (n_kv + nkptg - 1)/nkptg,
             (q->ne[2] + nbptg - 1)/nbptg,
             q->ne[3], 32, nsg, 1);
 
@@ -3579,15 +3584,16 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
 static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
-    // K/V row lists are handled by the dense kernels, not by the sparse path
-    if (op->src[5] != nullptr) {
-        return 0;
-    }
-
     int32_t n_kv_max = 0;
     memcpy(&n_kv_max, ((const int32_t *) op->op_params) + 4, sizeof(n_kv_max));
 
     if (n_kv_max <= 0) {
+        return 0;
+    }
+
+    // K/V row lists are handled by the dense kernels. only a single long list with few visible entries is worth
+    // another list: the entries are gathered as mask columns, and the kernels translate them to K/V rows
+    if (op->src[5] != nullptr && (op->src[5]->ne[1] != 1 || op->src[5]->ne[0] < 4*(int64_t) n_kv_max)) {
         return 0;
     }
 
@@ -3663,7 +3669,7 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     }
 
     const bool has_rows = op->src[5] != nullptr;
-    const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
+    const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op) && ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) == 0;
 
     if (rows_gather) {
         return GGML_TYPE_F16;
@@ -3729,7 +3735,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
 
     // the KV strides below must match the ones used by ggml_metal_op_flash_attn_ext
     const bool has_rows = op->src[5] != nullptr;
-    const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
+    const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op) && ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) == 0;
     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
     const ggml_type kv_type = dequant_kv ? GGML_TYPE_F16 : op->src[1]->type;
 
@@ -3910,7 +3916,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const ggml_tensor * kv_rows = op->src[5];
 
-    if (!kv_rows || ggml_metal_op_flash_attn_ext_use_vec(op)) {
+    if (!kv_rows || ggml_metal_op_flash_attn_ext_use_vec(op) || ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
         return 0;
     }
 
@@ -4037,7 +4043,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous buffer of the
     // attention type - quantized KV is first dequantized with the F16 pass
-    const bool rows_gather = has_rows && !use_vec;
+    const bool rows_gather = has_rows && !use_vec && !use_sparse;
 
     // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
@@ -4557,7 +4563,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         if (use_sparse) {
             assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
 
-            GGML_ASSERT(ne30 == ne11);
+            GGML_ASSERT(ne30 == ne11_attn);
 
             ggml_metal_kargs_flash_attn_ext_vec_idx args0 = {
                 /*.ne30              =*/ ne30,
@@ -4746,6 +4752,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_head_log2   =*/ n_head_log2,
             /*.logit_softcap =*/ logit_softcap,
             /*.n_kv_max_padded =*/ n_kv_max_padded,
+            /*.has_rows      =*/ has_rows,
         };
 
         // the listed KV rows are the same for all heads: use matrix multiplications
@@ -4763,6 +4770,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
                 ggml_metal_encoder_set_buffer  (enc, bid_dst,  5);
                 ggml_metal_encoder_set_buffer  (enc, bid_idx,  6);
+                ggml_metal_encoder_set_buffer  (enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 7);
 
                 // queries, scores, gathered rows, diagonals, indices, mask
                 ggml_metal_encoder_set_threadgroup_memory_size(enc, 16*256*2 + 16*32*4 + 4*8*64*2 + 2*64*4 + 32*4 + 32*2, 0);
@@ -4773,7 +4781,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             }
         }
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows && !use_sparse, has_rows && use_sparse, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4785,6 +4793,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, use_sparse ? bid_idx : (has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0), 8);
+        ggml_metal_encoder_set_buffer  (enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 9);
 
         const size_t smem = fa_vec_smem(nsg, nqptg);
 

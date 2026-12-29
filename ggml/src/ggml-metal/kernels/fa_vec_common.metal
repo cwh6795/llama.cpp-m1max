@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_map    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]]; // sparse: the lists hold mask columns, rows holds their KV rows
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -60,6 +61,7 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const int  * rows,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -314,6 +316,16 @@ kernel void kernel_flash_attn_ext_vec(
                         sm[qq*C + tiisg] = -MAXHALF;
                     }
                 }
+            }
+
+            // the mask is read, only the K/V rows are needed below
+            if (FC_flash_attn_ext_vec_has_map) {
+                FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                    const int i11 = spidx[ii*NW + tiisg];
+
+                    spidx[ii*NW + tiisg] = i11 >= 0 ? rows[i11] : -1;
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
             }
 
             // skip -INF mask

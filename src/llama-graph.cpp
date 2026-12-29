@@ -74,8 +74,9 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
-    const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
+    const uint32_t n_kv_rows = cparams.kv_row_blocks ? mctx->get_n_kv_row_blocks() :
+        cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_slices  = cparams.kv_row_blocks ? 1 : llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
     // the current ubatch uses rows only when rows are enabled and it can split into streams
@@ -111,13 +112,16 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.kv_row_blocks ? mctx->get_n_kv_row_blocks() :
+        cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
     } else {
-        const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
+        const uint32_t n_slices = cparams.kv_row_blocks ? 1 : llama_kv_cache::get_n_kv_slices(ubatch);
+
+        attn_mask.row_blocks = cparams.kv_row_blocks;
 
         attn_mask.rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv_rows, n_slices);
         ggml_set_input(attn_mask.rows);

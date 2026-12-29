@@ -50,6 +50,7 @@ struct llama_cparams {
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
+    bool kv_row_blocks;      // NemoChonk: search and attend over blocks of cells of the sequences (see llama_kv_cache::get_kv_row_blocks)
     bool no_perf;
     bool op_offload;
     bool kv_unified;

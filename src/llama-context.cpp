@@ -407,6 +407,7 @@ llama_context::llama_context(
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
+        cparams.kv_row_blocks = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
@@ -769,6 +770,18 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
         fa_auto_disabled = !cparams.flash_attn;
+    }
+
+    // other backends do not support the rows of ggml_lightning_indexer_rows
+    // this does not set kv_rows_active: the server would then share prompt cells between slots, which is not tested with
+    // these rows and the recurrent state of this model
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.kv_unified && cparams.flash_attn && cparams.offload_kqv && !getenv("LLAMA_KV_ROWS_DISABLE")) {
+        cparams.kv_row_blocks = true;
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model.dev_layer(il));
+            cparams.kv_row_blocks &= strcmp(ggml_backend_reg_name(reg), "MTL") == 0;
+        }
+        LLAMA_LOG_INFO("%s: kv_row_blocks = %d\n", func, cparams.kv_row_blocks);
     }
 
     // the fallback attends to the whole unified cache with a dense mask

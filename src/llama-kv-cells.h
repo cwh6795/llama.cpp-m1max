@@ -452,6 +452,18 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
+    // mark the blocks of 256 cells that hold cells of the sequence
+    void get_seq_blocks(llama_seq_id seq_id, std::vector<bool> & blocks) const {
+        const auto & bits = seq_bits[seq_id];
+
+        const size_t n = std::min(blocks.size(), bits.size()/4);
+        for (size_t b = 0; b < n; ++b) {
+            if (bits[4*b + 0] | bits[4*b + 1] | bits[4*b + 2] | bits[4*b + 3]) {
+                blocks[b] = true;
+            }
+        }
+    }
+
     // list cells in position order for a single sequence, in cell order for a union of sequences
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped

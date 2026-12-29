@@ -1422,6 +1422,46 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
+std::vector<uint32_t> llama_kv_cache::get_kv_row_blocks(const llama_ubatch & ubatch) const {
+    if (n_stream != 1 || get_size() % 256 != 0) {
+        return {};
+    }
+
+    const auto & cells = v_cells[0];
+
+    std::vector<bool> used(GGML_PAD(cells.used_max_p1(), 256)/256, false);
+
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        cells.get_seq_blocks(ubatch.seq_id_unq[s], used);
+    }
+
+    size_t n = std::count(used.begin(), used.end(), true);
+
+    // enough cells for the kernels that are made for long caches
+    const size_t n_min = GGML_PAD(8*hparams.indexer_top_k, 256)/256;
+
+    if (n == 0 || 4*std::max(n, n_min) > 3*used.size()) {
+        return {};
+    }
+
+    for (size_t b = 0; b < used.size() && n < n_min; ++b) {
+        if (!used[b]) {
+            used[b] = true;
+            ++n;
+        }
+    }
+
+    std::vector<uint32_t> res;
+    res.reserve(n);
+    for (size_t b = 0; b < used.size(); ++b) {
+        if (used[b]) {
+            res.push_back(b);
+        }
+    }
+
+    return res;
+}
+
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
@@ -1931,7 +1971,17 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        if (attn_mask.row_blocks) {
+            const auto blocks = get_kv_row_blocks(*ubatch);
+
+            GGML_ASSERT(n_slices == 1 && n_rows == 256*(int64_t) blocks.size());
+
+            for (int64_t i = 0; i < n_rows; ++i) {
+                data[i] = 256*blocks[i/256] + i%256;
+            }
+        } else {
+            cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        }
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -3217,6 +3267,11 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+uint32_t llama_kv_cache_context::get_n_kv_row_blocks() const {
+    // the worst case for graph reservation is the whole cache
+    return ubatches.empty() ? 0 : 256*kv->get_kv_row_blocks(ubatches[i_cur]).size();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

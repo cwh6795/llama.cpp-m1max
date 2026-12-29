@@ -593,6 +593,7 @@ kernel void kernel_flash_attn_ext_sparse_mm_f16_dk256_dv256(
         device const char * mask,
         device       char * dst,
         device const int  * idx,
+        device const int  * rows,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
@@ -653,7 +654,8 @@ kernel void kernel_flash_attn_ext_sparse_mm_f16_dk256_dv256(
         if (tiitg < SMM_NC) {
             const int i = ic + tiitg < args.n_kv_max_padded ? idx[ic + tiitg] : -1;
 
-            si[tiitg] = i;
+            // the list holds columns of the mask
+            si[tiitg] = i >= 0 && args.has_rows ? rows[i] : i;
             sm[tiitg] = i >= 0 ? pm[i] : -MAXHALF;
         }
 
@@ -1145,6 +1147,7 @@ kernel void kernel_lightning_indexer_h4_f16(
         device const char * w,
         device const char * m,
         device       char * dst,
+        device const int  * rows,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -1203,6 +1206,9 @@ kernel void kernel_lightning_indexer_h4_f16(
         }
     }
 
+    // the 256 columns are consecutive rows of k
+    const int i_key_0 = args.has_rows ? rows[i_kv_0] : i_kv_0;
+
     threadgroup float * pqk = sp + sgitg*32*16;
 
     const short it = tiisg/4;
@@ -1211,7 +1217,7 @@ kernel void kernel_lightning_indexer_h4_f16(
     for (short ik = 0; ik < 256 && i_kv_0 + ik < args.n_kv; ik += 16) {
         const int i_kv = i_kv_0 + ik;
 
-        device const half * kp = (device const half *) (k + i_kv*args.nbk2 + i_stream*args.nbk3);
+        device const half * kp = (device const half *) (k + (i_key_0 + ik)*args.nbk2 + i_stream*args.nbk3);
 
         simdgroup_float8x8 mc[4][2];
         FOR_UNROLL (short a = 0; a < 4; ++a) {
@@ -1273,6 +1279,7 @@ kernel void kernel_lightning_indexer_h4_few_f16(
         device const char * w,
         device const char * m,
         device       char * dst,
+        device const int  * rows,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
@@ -1291,7 +1298,6 @@ kernel void kernel_lightning_indexer_h4_few_f16(
 
     const float4 sw = *((device const float4 *) (w + i_batch*args.nbw1 + i_stream*args.nbw3));
 
-    device const half4 * kp = (device const half4 *) (k + i_kv_0*args.nbk2 + i_stream*args.nbk3) + tiisg;
     device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3) + i_kv_0;
     device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3)                    + i_kv_0;
 
@@ -1315,6 +1321,11 @@ kernel void kernel_lightning_indexer_h4_few_f16(
             return;
         }
     }
+
+    // the 256 columns are consecutive rows of k
+    const int i_key_0 = args.has_rows ? rows[i_kv_0] : i_kv_0;
+
+    device const half4 * kp = (device const half4 *) (k + i_key_0*args.nbk2 + i_stream*args.nbk3) + tiisg;
 
     for (short ik = 0; ik < 256 && i_kv_0 + ik < args.n_kv; ik += 16) {
         float mine = 0.0f;
@@ -1345,6 +1356,7 @@ kernel void kernel_lightning_indexer(
         device const char * w,
         device const char * m,
         device       char * dst,
+        device const int  * rows,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -1377,7 +1389,9 @@ kernel void kernel_lightning_indexer(
         half4x4 tmp;
 
         if (i_kv_0 + ik < args.n_kv) {
-            device const kd4x4_t * kr = (device const kd4x4_t *) (k + (i_kv_0 + ik)*args.nbk2 + i_stream*args.nbk3);
+            const int i_key = args.has_rows ? rows[i_kv_0 + ik] : i_kv_0 + ik;
+
+            device const kd4x4_t * kr = (device const kd4x4_t *) (k + i_key*args.nbk2 + i_stream*args.nbk3);
 
             deq_k(kr + i16/nl_k, i16%nl_k, tmp);
         } else {

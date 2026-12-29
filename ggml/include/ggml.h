@@ -2321,6 +2321,16 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // same as ggml_lightning_indexer, but column i of the mask and of the result is row kv_rows[i] of k
+    // kv_rows: [n_rows] I32, n_rows % 256 == 0, every run of 256 entries lists 256 consecutive rows. a single stream
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * kv_rows);
+
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 

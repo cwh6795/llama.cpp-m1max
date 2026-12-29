@@ -203,6 +203,11 @@ public:
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
+    // for models that search the whole cache for every token: the blocks of 256 cells, in the order of the cache, that hold
+    // the cells of the sequences of the ubatch. a few more blocks if there are not many
+    // empty if most of the used cache belongs to them (also with multiple streams)
+    std::vector<uint32_t> get_kv_row_blocks(const llama_ubatch & ubatch) const;
+
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -431,6 +436,9 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    // number of cells in llama_kv_cache::get_kv_row_blocks
+    uint32_t get_n_kv_row_blocks() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

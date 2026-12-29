@@ -527,6 +527,7 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  has_rows; // sparse: the lists hold mask columns, see ggml_flash_attn_ext_rows
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -1358,6 +1359,7 @@ typedef struct {
     int32_t  n_kv;
     int32_t  n_batch;
     int32_t  mask_ne3;
+    int32_t  has_rows;
     uint64_t nb1;
     uint64_t nb3;
     uint64_t nbq1;
