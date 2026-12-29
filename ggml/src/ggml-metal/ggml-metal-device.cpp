@@ -513,7 +513,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer(
         ggml_metal_library_t lib,
         const ggml_tensor * op,
-        bool h4) {
+        bool h4,
+        bool few) {
     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
 
     char base[256];
@@ -522,7 +523,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     const int16_t nh = op->src[0]->ne[1];
 
     if (h4) {
-        const char * name_h4 = "kernel_lightning_indexer_h4_f16";
+        const char * name_h4 = few ? "kernel_lightning_indexer_h4_few_f16" : "kernel_lightning_indexer_h4_f16";
 
         ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name_h4);
         if (!res.pipeline) {

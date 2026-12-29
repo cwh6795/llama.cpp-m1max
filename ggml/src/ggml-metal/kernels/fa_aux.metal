@@ -1228,6 +1228,53 @@ kernel void kernel_lightning_indexer_h4_f16(
     }
 }
 
+// 4 heads, f16 keys, a few tokens (decode): a simdgroup reads one key at a time, 4 components per lane,
+// and the query stays in registers. same number formats per score as the kernels around it, other order of sums
+kernel void kernel_lightning_indexer_h4_few_f16(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr short DK4 = OP_LIGHTNING_INDEXER_DK/4;
+
+    const int i_batch  = tgpig.y;
+    const int i_stream = tgpig.z;
+    const int i_kv_0   = tgpig.x*1024 + sgitg*256;
+
+    device const char * pq = q + i_batch*args.nbq2 + i_stream*args.nbq3;
+    float4x4 t;
+    FOR_UNROLL (short ih = 0; ih < 4; ++ih) {
+        t[ih] = float4(half4(((device const float4 *) (pq + ih*args.nbq1))[tiisg]));
+    }
+    const float4x4 mq = transpose(t);
+
+    const float4 sw = *((device const float4 *) (w + i_batch*args.nbw1 + i_stream*args.nbw3));
+
+    device const half4 * kp = (device const half4 *) (k + i_kv_0*args.nbk2 + i_stream*args.nbk3) + tiisg;
+    device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3) + i_kv_0;
+    device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3)                    + i_kv_0;
+
+    for (short ik = 0; ik < 256 && i_kv_0 + ik < args.n_kv; ik += 16) {
+        float mine = 0.0f;
+
+        FOR_UNROLL (short j = 0; j < 16; ++j) {
+            const float4 r = max(simd_sum(mq*float4(kp[(ik + j)*DK4])), 0.0f)*sw;
+            if (tiisg == j) {
+                mine = r[0] + r[1] + r[2] + r[3];
+            }
+        }
+
+        if (tiisg < 16) {
+            pd[ik + tiisg] = mine + (float) pm[ik + tiisg];
+        }
+    }
+}
+
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
 
 template<

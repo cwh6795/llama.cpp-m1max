@@ -1554,13 +1554,22 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
 
-    // batches of tokens with 4 heads and packed f16 keys
-    const bool h4 = q->ne[1] == 4 && q->ne[2] >= 8 && k->type == GGML_TYPE_F16 && k->ne[2] % 16 == 0 &&
+    // decode with many keys: a kernel for a few tokens
+    const bool few = q->ne[2] < 8;
+
+    // 4 heads and packed f16 keys
+    const bool h4 = q->ne[1] == 4 && (!few || k->ne[2] >= 65536) && k->type == GGML_TYPE_F16 && k->ne[2] % 16 == 0 &&
         k->nb[2] == OP_LIGHTNING_INDEXER_DK*sizeof(ggml_fp16_t);
 
-    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, h4);
+    auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer(ctx->lib, op, h4, few);
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+
+    if (h4 && few) {
+        ggml_metal_encoder_dispatch_threadgroups(enc, (k->ne[2] + 1023)/1024, q->ne[2], q->ne[3], 128, 1, 1);
+
+        return 1;
+    }
 
     if (h4) {
         ggml_metal_encoder_dispatch_threadgroups(enc, (q->ne[2] + 7)/8, (k->ne[2] + 1023)/1024, q->ne[3], 128, 1, 1);

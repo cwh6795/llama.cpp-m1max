@@ -1248,6 +1248,18 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
 #endif
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // decode with a long cache: the cell list of one mask row is built by several threadgroups
+    for (int kv : { 16384, 16512, 65664, 131072, 262144 }) {
+        for (int nv : { 1, 33, 2048 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, nv));
+        }
+    }
+    for (int64_t nb : { 1, 2, 7 }) {
+        for (int64_t kv : { 65536, 65552, 66560, 131072 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, nb, 1, 1, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, nb, 2, 1, GGML_TYPE_F16));
+        }
+    }
     std::default_random_engine rng(0);
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
