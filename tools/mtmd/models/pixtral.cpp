@@ -3,6 +3,8 @@
 ggml_tensor * mtmd_graph_pixtral::build_mm(ggml_tensor * w, ggml_tensor * x) const {
     ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
     ggml_prec_set_acc(cur, GGML_PREC_BF16);
+    // the inputs reach 5.9e4, close to the f16 limit: some images overflow with half operands (q8_0 on Metal)
+    ggml_prec_set_src(cur, GGML_PREC_F32, 1);
     return cur;
 }
 
