@@ -331,9 +331,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * mask = build_indexer_mask(inp, x, il);
-    // the indexer leaves at most top_k cells visible per token. gathering them pays off only for
-    // batches, and when they are a small part of the cache
-    const bool sparse = mask && n_tokens >= 20 && mask->ne[0] >= 8*int64_t(hparams.indexer_top_k);
+    // the indexer leaves at most top_k cells visible per token. listing them pays off when they are a small
+    // part of the cache: for batches, and for a single token (the usual decode step)
+    const int64_t n_top = hparams.indexer_top_k;
+    const bool sparse = mask && ((n_tokens >= 20 && mask->ne[0] >= 8*n_top) || (n_tokens == 1 && mask->ne[0] >= 4*n_top));
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask,
             sparse ? hparams.indexer_top_k : 0);
 }

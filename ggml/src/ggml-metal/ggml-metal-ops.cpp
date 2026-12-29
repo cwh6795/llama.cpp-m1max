@@ -4700,7 +4700,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         };
 
         // the listed KV rows are the same for all heads: use matrix multiplications
-        if (use_sparse && props_dev->has_simdgroup_mm && kv_type == GGML_TYPE_F16 && ne00 == 256 && ne20 == 256 &&
+        // one threadgroup computes 16 heads of a token, so a few tokens are faster with the kernel below, which splits the rows
+        if (use_sparse && ne01 >= 20 && props_dev->has_simdgroup_mm && kv_type == GGML_TYPE_F16 && ne00 == 256 && ne20 == 256 &&
             ne02 % 16 == 0 && ne12 == 1 && ne32 == 1 && !has_bias && !has_scap && !has_sinks) {
             auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_mm(lib);
 
