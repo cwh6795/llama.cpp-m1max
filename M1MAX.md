@@ -12,13 +12,23 @@ Measured on an M1 Max (32-core GPU, 64 GB) with NemoChonk Nano 95B A7B MXFP4, `-
 | write after 2.9K tokens | 32.5 tok/s | 39.4 tok/s |
 | read a picture of the largest size (2.2K tokens) | not measured | 10.9 s |
 
-All of `test-backend-ops` passes on this machine for the last source commit (23917/23917). The 272K and writing rows were measured before the picture encoder change, the 272K row also before the bf16 fix in the `mul_mm_id` commit.
+Writing in a long conversation, before and after the last three source commits (330K context, text continuation without thinking, 300 tokens, 2 runs each; b13526 was not measured at these lengths):
+
+| tokens in the cache | before | after |
+|---|---|---|
+| 30K | 36.2 / 36.1 tok/s | 38.1 / 38.1 tok/s |
+| 100K | 34.2 / 34.1 | 36.6 / 36.6 |
+| 200K | 31.1 / 31.5 | 35.3 / 35.3 |
+| 300K | 31.0 / 30.5 | 34.1 / 34.1 |
+
+All of `test-backend-ops` passes on this machine for the last source commit (23956/23956, 39 of them new). The first table was measured before these commits, its 272K and writing rows also before the picture encoder change, the 272K row also before the bf16 fix in the `mul_mm_id` commit.
 
 ## Limits
 
 - Tested with this model and this machine only.
 - Some kernels add in a different order, so answers can differ from upstream. Accuracy was checked against double precision.
 - mxfp4 expert multiplications use half intermediates before Apple9 (largest value 65504). The largest input seen with this model was 124, in a text of about 5.5K tokens. Check the range before using other mxfp4 models.
+- The q8_0 picture encoder works since the f32 change, but it read very small Korean text slightly worse than bf16.
 - The commits are split by feature. Only the last source commit was built and tested as a whole.
 
 ## Build
