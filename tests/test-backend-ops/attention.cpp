@@ -1880,6 +1880,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
+    // a list that is almost as long as the cache
+    for (int64_t nb : {2, 7, 20, 50, 512}) {
+        for (int64_t kv : {2304, 4096}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+        }
+    }
     // a long list with few visible entries
     for (int64_t nb : {1, 5, 20, 33}) {
         for (int64_t kv : {4096, 16384, 65536}) {
