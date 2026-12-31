@@ -427,3 +427,39 @@ def test_vision_kv_unified_full(n_busy: int):
         assert busy.status_code == 200, busy.body
         assert busy.body["tokens_predicted"] == 64
         assert res.status_code == 200, res.body
+
+
+# full KV cache: idle slots below --slot-min-keep are cleared first, then the least recently used ones
+# slot 1 is the one to clear in both cases, the first slot by id is always the wrong one
+@pytest.mark.parametrize("use_image", [False, True])
+@pytest.mark.parametrize("slot_min_keep, fill_order", [
+    (0,   [1, 0]), # slot 1 is the least recently used one
+    (400, [0, 1]), # slot 1 is used last, but it is short
+])
+def test_kv_unified_full_clear_order(use_image: bool, slot_min_keep: int, fill_order: list[int]):
+    global server
+    server.n_slots = 3
+    server.n_ctx = 1024
+    server.kv_unified = True
+    server.swa_full = True
+    server.no_cache_idle_slots = True
+    server.slot_min_keep = slot_min_keep
+    server.cache_ram = 0
+    server.server_slots = True
+    server.start()
+
+    n_fill = {0: 570, 1: 350}
+    for i in fill_order:
+        res = server.make_request("POST", "/completions", data={"id_slot": i, "n_predict": 1, "prompt": [100 + i] * n_fill[i]})
+        assert res.status_code == 200, res.body
+
+    prompt = [200] * 260
+    if use_image:
+        prompt = {JSON_PROMPT_STRING_KEY: "What is this: <__media__>\n", JSON_MULTIMODAL_KEY: [get_img_url("IMG_BASE64_0")]}
+    res = server.make_request("POST", "/completions", data={"id_slot": 2, "n_predict": 1, "prompt": prompt})
+    assert res.status_code == 200, res.body
+
+    res = server.make_request("GET", "/slots")
+    n_tokens = [slot.get("n_prompt_tokens") or 0 for slot in res.body]
+    assert n_tokens[0] >= n_fill[0]
+    assert n_tokens[1] == 0

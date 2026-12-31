@@ -59,6 +59,8 @@ Short requests next to a long conversation: three unrelated requests of about 40
 
 Two short requests at the same moment still clear the conversation when there are only two slots.
 
+When the shared KV cache is full (`--kv-unified`), idle slots are cleared in the same order: below `--slot-min-keep` first, then the least recently used one. Before, it was the first slot by id. A picture now does this too; before, it failed with `failed to process mtmd chunk` until a slot was cleared. If all other slots are busy, a picture still fails.
+
 With this branch all of `test-backend-ops` passes on this machine (24074/24074). `EPILOGUE_ALIAS` failed once in an earlier run and not in about 140 repeats: its limit is relative to a sum of random numbers that can be close to 0.
 
 ## Limits

@@ -2158,7 +2158,6 @@ private:
 
     // return true if at least one slot has been cleared
     // TODO: improve logic
-    //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
     bool try_clear_idle_slots() {
@@ -2168,10 +2167,9 @@ private:
             return res;
         }
 
-        for (auto & slot : slots) {
-            if (slot.is_processing()) {
-                continue;
-            }
+        // same order as for a new request: the slots below --slot-min-keep first, then the least recently used ones
+        for (auto * idle : get_free_slots(slots.size(), -1)) {
+            auto & slot = *idle;
 
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
