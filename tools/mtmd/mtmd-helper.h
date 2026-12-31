@@ -214,6 +214,22 @@ MTMD_API int32_t mtmd_helper_decode_image_chunk(mtmd_context * ctx,
                                                 mtmd_helper_post_decode_callback callback,
                                                 void * user_data);
 
+// same as mtmd_helper_decode_image_chunk(), but it can go on after a failed call:
+// *n_decoded is the number of tokens of the chunk that are already in the memory (0 for a new chunk), updated after each batch
+// when a call returns 1 (no room in the KV cache), free some cells and repeat it with the same arguments
+// n_past is the position of the start of the chunk in all calls
+MTMD_API int32_t mtmd_helper_decode_image_chunk_resume(mtmd_context * ctx,
+                                                       struct llama_context * lctx,
+                                                       const mtmd_input_chunk * chunk,
+                                                       float * encoded_embd,
+                                                       llama_pos n_past,
+                                                       llama_seq_id seq_id,
+                                                       int32_t n_batch,
+                                                       llama_pos * new_n_past,
+                                                       mtmd_helper_post_decode_callback callback,
+                                                       void * user_data,
+                                                       int32_t * n_decoded);
+
 //
 // video input helpers (requires ffmpeg/ffprobe installed on the system, or a mtmd_helper_video_decoder)
 // the notion of video only exists at the helper level, it is not visible to the core mtmd library

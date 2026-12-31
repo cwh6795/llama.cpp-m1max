@@ -364,3 +364,66 @@ def test_vision_ocr_two_images():
     })
     content = body["choices"][0]["message"]["content"].lower()
     assert "hello world" in content and "2026" in content, f"expected the text of both images in {content!r}"
+
+
+# the slots share one KV cache: idle slots keep their tokens, an image that does not fit must free them like text does
+@pytest.mark.parametrize("n_busy", [0, 1])
+def test_vision_kv_unified_full(n_busy: int):
+    global server
+    server.n_slots = 3
+    server.n_ctx = 1024
+    server.kv_unified = True
+    server.swa_full = True
+    server.no_cache_idle_slots = True
+    server.cache_ram = 0
+    server.server_slots = True
+    server.n_predict = -1
+    server.temperature = 0.0
+    server.start()
+
+    def ask_image():
+        return server.make_request("POST", "/completions", data={
+            "id_slot": 2,
+            "n_predict": 4,
+            "prompt": {JSON_PROMPT_STRING_KEY: "What is this: <__media__>\n", JSON_MULTIMODAL_KEY: [get_img_url("IMG_BASE64_0")]},
+        })
+
+    def n_tokens():
+        res = server.make_request("GET", "/slots")
+        assert res.status_code == 200
+        return [slot.get("n_prompt_tokens") or 0 for slot in res.body]
+
+    # reference: the same image with an empty cache
+    ref = ask_image()
+    assert ref.status_code == 200, ref.body
+    n_image = n_tokens()[2]
+    res = server.make_request("POST", "/completions", data={"id_slot": 2, "n_predict": 1, "prompt": [5]})
+    assert res.status_code == 200, res.body
+
+    # two conversations fill the cache, less than one image is left
+    n_fill = (server.n_ctx - n_image // 2) // 2
+    for i in range(2):
+        res = server.make_request("POST", "/completions", data={"id_slot": i, "n_predict": 1, "prompt": [100 + i] * n_fill})
+        assert res.status_code == 200, res.body
+    before = n_tokens()
+    assert min(before[:2]) >= n_fill and server.n_ctx - sum(before[:2]) < n_image
+
+    if n_busy == 0:
+        res = ask_image()
+        assert res.status_code == 200, res.body
+        assert res.body["content"] == ref.body["content"]
+        # only as many conversations as needed are dropped
+        assert n_tokens()[:2] == [0, before[1]]
+    else:
+        # the conversation in slot 0 goes on, only the idle slot 1 may be dropped
+        def go_on():
+            return server.make_request("POST", "/completions", data={
+                "id_slot": 0,
+                "n_predict": 64,
+                "ignore_eos": True,
+                "prompt": [100] * n_fill,
+            })
+        busy, res = parallel_function_calls([(go_on, ()), (ask_image, ())])
+        assert busy.status_code == 200, busy.body
+        assert busy.body["tokens_predicted"] == 64
+        assert res.status_code == 200, res.body

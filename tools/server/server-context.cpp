@@ -993,12 +993,17 @@ static int encode_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch,
     return 0;
 }
 
-// returns 0 on success
+// process_mtmd_chunk(): the KV cache has no room for the chunk, the call can be repeated after cells were freed
+static constexpr int32_t MTMD_CHUNK_NO_ROOM = -2;
+
+// returns 0 on success, MTMD_CHUNK_NO_ROOM if the KV cache is full (the encoded chunk stays in mbatch), another value on error
+// n_decoded: tokens of the chunk that are already in the KV cache, 0 at first. a repeated call goes on from there,
+//            because many models cannot remove a part of a sequence
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
-static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out) {
+static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out, int32_t & n_decoded) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
@@ -1026,11 +1031,11 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                         batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
                     }
 
-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
+                    return common_speculative_process(data->spec, batch) ? 0 : -1; // 1 is reserved for a full KV cache
                 };
 
                 llama_pos new_n_past; // unused for now
-                res = mtmd_helper_decode_image_chunk(
+                res = mtmd_helper_decode_image_chunk_resume(
                     mctx,
                     slot.ctx_tgt,
                     chunk.get(),
@@ -1040,11 +1045,12 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                     llama_n_batch(slot.ctx_tgt),
                     &new_n_past,
                     cb,
-                    &cb_data
+                    &cb_data,
+                    &n_decoded
                 );
                 if (res != 0) {
                     SLT_ERR(slot, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
-                    return -1;
+                    return res == 1 ? MTMD_CHUNK_NO_ROOM : -1;
                 }
                 n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
                 return 0; // success
@@ -4815,14 +4821,29 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        int32_t n_decoded = 0;
+                        while (true) {
+                            queue_tasks.yield_to_queue([&]() {
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out, n_decoded);
+                            });
+
+                            // same as for the text batches in decode(): idle slots keep their cells until the next task,
+                            // free them one by one and try again
+                            if (res != MTMD_CHUNK_NO_ROOM || !try_clear_idle_slots()) {
+                                break;
+                            }
+
+                            SLT_WRN(slot, "no room in the KV cache for the mtmd chunk, retrying, idx = %d, n_decoded = %d\n", (int) cur_token_idx, n_decoded);
+                        }
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
                             send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
                             slot.release();
+                            if (n_decoded > 0) {
+                                // the KV cache holds a part of the chunk that the prompt does not know about
+                                slot.prompt_clear();
+                            }
                             return; // the slot is done, skip it entirely
                         }
 
